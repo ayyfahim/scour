@@ -41,7 +41,8 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path $activeCacheDir "CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55")
           [System.IO.File]::WriteAllBytes((Join-Path $activeCacheDir "build.bin"), (New-Object byte[] 2097152))
 
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/scour-dryrun.ps1 -Paths @((Get-Location).Path, $fixtureRoot) -MinFolderMB 1 -MinCandidateMB 1 -SkipSystemRules -NoPrompt -OutputPath $outJson
+          $scanPathsArg = "$((Get-Location).Path),$fixtureRoot"
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/scour-dryrun.ps1 -Paths $scanPathsArg -MinFolderMB 1 -MinCandidateMB 1 -SkipSystemRules -NoPrompt -OutputPath $outJson
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path -LiteralPath $outJson)) {
             Write-Error "scour-dryrun.ps1 did not create $outJson"

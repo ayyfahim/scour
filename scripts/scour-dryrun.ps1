@@ -1692,11 +1692,16 @@ if ($drivesInfo.Count -gt 0) {
     Write-Host ""
 }
 
-# Resolve target scan paths
+# Resolve target scan paths (supports both PS arrays and comma-separated strings via powershell.exe -File)
 $targetRoots = New-Object 'System.Collections.Generic.List[string]'
 if ($Paths.Count -gt 0) {
     foreach ($p in $Paths) {
-        if (-not [string]::IsNullOrWhiteSpace($p)) { $targetRoots.Add($p.Trim()) }
+        if (-not [string]::IsNullOrWhiteSpace($p)) {
+            foreach ($tok in $p.Split(',')) {
+                $cleaned = $tok.Trim().Trim('"')
+                if (-not [string]::IsNullOrWhiteSpace($cleaned)) { $targetRoots.Add($cleaned) }
+            }
+        }
     }
 } else {
     $defaultDirs = @()
