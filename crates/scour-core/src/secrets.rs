@@ -65,7 +65,7 @@ fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>> {
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
+    use windows_sys::Win32::Foundation::LocalFree;
 
     unsafe {
         let mut in_blob = CRYPT_INTEGER_BLOB {
@@ -99,7 +99,7 @@ fn unprotect_bytes(cipher: &[u8]) -> Result<String> {
     use windows_sys::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
+    use windows_sys::Win32::Foundation::LocalFree;
 
     unsafe {
         let mut in_blob = CRYPT_INTEGER_BLOB {

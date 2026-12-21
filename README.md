@@ -40,9 +40,10 @@ It combines deterministic OS/app cache rules and byte-verified structural cache 
 You do **not** need Rust, Qt, or any installer to test Scour's core logic on your Windows PC. Run our standalone PowerShell 5.1 dry-run script—it never deletes or moves anything and writes a single anonymized `scour-dryrun-report.json`:
 
 ```powershell
-# Download and run the read-only dry-run script in PowerShell:
-irm https://raw.githubusercontent.com/ayyfahim/scour/main/scripts/scour-dryrun.ps1 -OutFile scour-dryrun.ps1
-.\scour-dryrun.ps1
+# Download into your Downloads folder and run the read-only dry-run script in PowerShell:
+$s = "$env:USERPROFILE\Downloads\scour-dryrun.ps1"
+irm https://raw.githubusercontent.com/ayyfahim/scour/main/scripts/scour-dryrun.ps1 -OutFile $s
+powershell -NoProfile -ExecutionPolicy Bypass -File $s
 ```
 
 Or download both [`scripts/scour-dryrun.ps1`](scripts/scour-dryrun.ps1) and [`scripts/run-scour-dryrun.cmd`](scripts/run-scour-dryrun.cmd) into the same folder and double-click `run-scour-dryrun.cmd`.

@@ -1615,10 +1615,42 @@ $report = [ordered]@{
     ai_triage_preview            = @($aiDecisions)
 }
 
-# Save JSON report
+# Resolve a safe user output directory (NEVER write inside C:\Windows\System32 or any protected OS folder!)
+function Get-SafeDefaultReportPath {
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $downloads = Join-Path $env:USERPROFILE "Downloads"
+        if ([System.IO.Directory]::Exists($downloads)) {
+            return (Join-Path $downloads "scour-dryrun-report.json")
+        }
+        $desktop = Join-Path $env:USERPROFILE "Desktop"
+        if ([System.IO.Directory]::Exists($desktop)) {
+            return (Join-Path $desktop "scour-dryrun-report.json")
+        }
+        if ([System.IO.Directory]::Exists($env:USERPROFILE)) {
+            return (Join-Path $env:USERPROFILE "scour-dryrun-report.json")
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and [System.IO.Directory]::Exists($env:TEMP)) {
+        return (Join-Path $env:TEMP "scour-dryrun-report.json")
+    }
+    return (Join-Path (Get-Location).Path "scour-dryrun-report.json")
+}
+
 if ([string]::IsNullOrWhiteSpace($OutputPath)) {
-    $baseOut = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { $PSScriptRoot } else { (Get-Location).Path }
-    $OutputPath = Join-Path $baseOut "scour-dryrun-report.json"
+    $OutputPath = Get-SafeDefaultReportPath
+} else {
+    $resolvedOut = $OutputPath
+    try { $resolvedOut = [System.IO.Path]::GetFullPath($OutputPath) } catch {}
+    if (Test-ScourProtectedPath -RawPath $resolvedOut) {
+        $safeFallback = Get-SafeDefaultReportPath
+        Write-Host "  [Safety] Refused to save report inside protected system path '$resolvedOut'. Redirecting to '$safeFallback'." -ForegroundColor Yellow
+        $OutputPath = $safeFallback
+    }
+}
+
+$outParent = Split-Path -Parent $OutputPath
+if (-not [string]::IsNullOrWhiteSpace($outParent) -and (-not [System.IO.Directory]::Exists($outParent))) {
+    [void][System.IO.Directory]::CreateDirectory($outParent)
 }
 
 $jsonText = $report | ConvertTo-Json -Depth 8
