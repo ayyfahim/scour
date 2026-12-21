@@ -1,0 +1,23 @@
+[package]
+name = "scour-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform Qt 6 / QML desktop application for Scour powered by KDAB cxx-qt."
+
+[[bin]]
+name = "scour-ui"
+path = "src/main.rs"
+
+[dependencies]
+cxx.workspace = true
+cxx-qt.workspace = true
+cxx-qt-lib.workspace = true
+dirs.workspace = true
+scour-core = { path = "../scour-core" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+cxx-qt-build.workspace = true

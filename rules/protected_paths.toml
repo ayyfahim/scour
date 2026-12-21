@@ -1,0 +1,81 @@
+# Hard-blocked paths & AppData safety guardrails (always enforced before AI or deletion).
+
+[windows_protected_trees]
+paths = [
+    "\\Windows",
+    "\\Program Files",
+    "\\Program Files (x86)",
+    "\\ProgramData",
+    "\\Users\\Default",
+    "\\Users\\Public",
+    "\\Recovery",
+    "\\System Volume Information",
+    "\\$Recycle.Bin",
+    "\\Config.Msi",
+    "\\PerfLogs",
+    "\\Boot",
+    "\\Documents and Settings",
+    "\\$WinREAgent",
+]
+
+[unix_protected_trees]
+paths = [
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/etc",
+    "/lib",
+    "/lib64",
+    "/boot",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/run",
+    "/System",
+    "/Library/Extensions",
+    "/Applications",
+]
+
+[appdata_never_touch_names]
+# Exact file or directory names inside AppData that must never be proposed for deletion
+names = [
+    "Cookies",
+    "Login Data",
+    "Login Data For Account",
+    "Local Storage",
+    "IndexedDB",
+    "Session Storage",
+    "Preferences",
+    "Secure Preferences",
+    "Web Data",
+    "Bookmarks",
+    "History",
+    "Extensions",
+    "Saved Games",
+    "SaveData",
+    "Saves",
+    "Profiles",
+    "Docker",
+    "Programs",
+    "WindowsApps",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+]
+
+[appdata_never_touch_extensions]
+extensions = [
+    "exe",
+    "dll",
+    "sys",
+    "sqlite",
+    "sqlite3",
+    "db",
+    "kdbx",
+    "pem",
+    "key",
+    "pfx",
+    "p12",
+    "sav",
+    "save",
+]

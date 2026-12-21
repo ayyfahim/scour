@@ -1,0 +1,179 @@
+# Community-maintained deterministic Windows cache rules (Layer 1)
+# Inspired by BleachBit CleanerML, Winapp2.ini, and tw93/Mole (GPL-3.0).
+# Safe to edit and extend via PRs.
+
+[[rule]]
+id = "windows-user-temp"
+name = "Windows User Temp"
+category = "system"
+paths = ["%TEMP%"]
+min_age_days = 1
+default_selected = true
+risk = "safe"
+description = "Temporary files created by Windows apps and installers."
+
+[[rule]]
+id = "windows-crash-dumps"
+name = "Windows Crash Dumps"
+category = "diagnostics"
+paths = [
+    "%LOCALAPPDATA%\\CrashDumps",
+    "%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportArchive",
+    "%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportQueue",
+]
+min_age_days = 3
+default_selected = true
+risk = "safe"
+description = "Application crash minidumps and Windows Error Reporting archives."
+
+[[rule]]
+id = "chromium-browsers-cache"
+name = "Chromium Browser Caches (Chrome, Edge, Brave, Vivaldi)"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Cache\\Cache_Data",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Code Cache",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\GPUCache",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\ShaderCache",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\GrShaderCache",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Cache\\Cache_Data",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Code Cache",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\GPUCache",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Cache\\Cache_Data",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Code Cache",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\*\\Cache\\Cache_Data",
+]
+processes = ["chrome", "msedge", "brave", "vivaldi"]
+lockfile_relative = "..\\..\\lockfile"
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Rebuildable HTTP, JS bytecode, and GPU caches. Cookies, passwords, history, and profiles are never touched."
+
+[[rule]]
+id = "firefox-cache"
+name = "Firefox Disk & Startup Cache"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\Mozilla\\Firefox\\Profiles\\*\\cache2",
+    "%LOCALAPPDATA%\\Mozilla\\Firefox\\Profiles\\*\\startupCache",
+]
+processes = ["firefox"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Firefox local disk and startup caches (bookmarks, logins, and profiles in Roaming are untouched)."
+
+[[rule]]
+id = "discord-cache"
+name = "Discord Media & Code Cache"
+category = "apps"
+paths = [
+    "%APPDATA%\\discord\\Cache\\Cache_Data",
+    "%APPDATA%\\discord\\Code Cache",
+    "%APPDATA%\\discord\\GPUCache",
+]
+processes = ["Discord"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Cached Discord images, embeds, and JS code cache."
+
+[[rule]]
+id = "spotify-cache"
+name = "Spotify Streaming Storage Cache"
+category = "apps"
+paths = [
+    "%LOCALAPPDATA%\\Spotify\\Storage",
+    "%LOCALAPPDATA%\\Spotify\\Browser\\Cache\\Cache_Data",
+]
+processes = ["Spotify"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Cached Spotify audio streams and embedded browser cache."
+
+[[rule]]
+id = "new-outlook-webview-cache"
+name = "Outlook (New) WebView2 Cache"
+category = "apps"
+paths = [
+    "%LOCALAPPDATA%\\Microsoft\\Olk\\EBWebView\\Default\\Cache\\Cache_Data",
+    "%LOCALAPPDATA%\\Microsoft\\Olk\\EBWebView\\Default\\Code Cache",
+    "%LOCALAPPDATA%\\Microsoft\\Olk\\logs",
+]
+processes = ["olk"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Embedded Edge WebView2 cache and logs for the New Outlook client."
+
+[[rule]]
+id = "squirrel-temp"
+name = "Squirrel Auto-Updater Temp"
+category = "apps"
+paths = ["%LOCALAPPDATA%\\SquirrelTemp"]
+min_age_days = 2
+default_selected = true
+risk = "safe"
+description = "Leftover temporary installer extraction directory created by Electron/Squirrel updaters."
+
+[[rule]]
+id = "dev-package-caches"
+name = "Developer Package Manager Caches (pip, npm, uv, NuGet, Gradle)"
+category = "developer"
+paths = [
+    "%LOCALAPPDATA%\\pip\\Cache",
+    "%LOCALAPPDATA%\\npm-cache",
+    "%LOCALAPPDATA%\\uv\\cache",
+    "%LOCALAPPDATA%\\NuGet\\v3-cache",
+    "%USERPROFILE%\\.gradle\\caches",
+]
+min_age_days = 7
+default_selected = false
+risk = "rebuildable"
+description = "Downloaded package archives that can be re-fetched on next build."
+
+[[rule]]
+id = "gpu-shader-caches"
+name = "DirectX / NVIDIA / AMD / Intel Shader Caches"
+category = "gpu"
+paths = [
+    "%LOCALAPPDATA%\\D3DSCache",
+    "%LOCALAPPDATA%\\NVIDIA\\DXCache",
+    "%LOCALAPPDATA%\\NVIDIA\\GLCache",
+    "%LOCALAPPDATA%Low\\NVIDIA\\PerDriverVersion\\DXCache",
+    "%LOCALAPPDATA%\\AMD\\DxCache",
+    "%LOCALAPPDATA%\\AMD\\GLCache",
+    "%LOCALAPPDATA%Low\\Intel\\ShaderCache",
+]
+min_age_days = 14
+default_selected = false
+risk = "rebuildable_stutter"
+description = "Compiled GPU shaders. Safe to remove, but games will briefly recompile shaders (stutter) on next launch."
+
+[[rule]]
+id = "adobe-media-cache"
+name = "Adobe Media & Peak Files Cache"
+category = "creative"
+paths = [
+    "%APPDATA%\\Adobe\\Common\\Media Cache Files",
+    "%APPDATA%\\Adobe\\Common\\Media Cache",
+    "%APPDATA%\\Adobe\\Common\\Peak Files",
+]
+processes = ["Adobe Premiere Pro", "AfterFX", "Adobe Media Encoder"]
+min_age_days = 14
+default_selected = false
+risk = "rebuildable"
+description = "Regenerable Premiere Pro / After Effects conformed audio and video peak caches."
+
+[[rule]]
+id = "unreal-ddc"
+name = "Unreal Engine Global Derived Data Cache"
+category = "creative"
+paths = ["%LOCALAPPDATA%\\UnrealEngine\\Common\\DerivedDataCache"]
+processes = ["UnrealEditor"]
+min_age_days = 14
+default_selected = false
+risk = "rebuildable"
+description = "Compiled Unreal Engine asset/shader cache. Regenerates automatically when projects reopen."

@@ -1,0 +1,19 @@
+[package]
+name = "scour-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fast, safety-first CLI for Scour disk cleanup, structural cache fingerprinting, quarantine, and BYOK AI triage."
+
+[[bin]]
+name = "scour"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+scour-core = { path = "../scour-core" }
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
