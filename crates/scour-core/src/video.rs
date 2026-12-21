@@ -55,7 +55,11 @@ const KNOWN_CAMERA_MAKERS: &[(&str, &str)] = &[
     ("canon", "Canon"),
     ("nikon", "Nikon"),
     ("gopro", "GoPro"),
-    ("dji", "DJI"),
+    ("com.dji", "DJI"),
+    ("djmd", "DJI"),
+    ("dji.", "DJI"),
+    ("dji ", "DJI"),
+    ("dji_", "DJI"),
 ];
 
 /// Tier 1: Pure-Rust MP4/MOV box walker. Skips `mdat` media payloads completely so inspecting
@@ -145,7 +149,11 @@ fn extract_metadata_clues_from_bytes(data: &[u8], out: &mut VideoContainerMeta) 
         }
     }
 
-    if ascii.contains("location.iso6709") || ascii.contains("\u{00a9}xyz") || ascii.contains("gps") {
+    if ascii.contains("location.iso6709")
+        || ascii.contains("\u{00a9}xyz")
+        || ascii.contains("gpslatitude")
+        || ascii.contains("com.apple.quicktime.location")
+    {
         out.has_gps_tag = true;
     }
 }
@@ -209,11 +217,11 @@ pub fn estimate_visual_scan_cost(video_count: usize) -> VisualScanEstimate {
 /// Tier 2: Build a compact 768x512 2x3 JPEG contact sheet (~50 KB) locally using fast keyframe
 /// seeking (`-ss` before `-i`), never decoding or uploading the full video.
 pub fn generate_contact_sheet(video_path: &Path, output_jpeg: &Path) -> Result<PathBuf> {
-    if !is_ffmpeg_available() {
+    let Some(ffmpeg_bin) = find_ffmpeg_binary() else {
         bail!(
-            "ffmpeg/ffprobe not found on PATH. Install ffmpeg (or enable Windows Media Foundation plugin) to generate 2x3 video contact sheets."
+            "ffmpeg not found on PATH or standard install directories. Install ffmpeg (e.g. `winget install Gyan.FFmpeg`) to generate 2x3 video contact sheets."
         );
-    }
+    };
 
     let duration_secs = probe_duration_secs(video_path).unwrap_or(60.0).max(5.0);
     let fractions = [0.10, 0.25, 0.45, 0.65, 0.80, 0.92];
@@ -226,7 +234,7 @@ pub fn generate_contact_sheet(video_path: &Path, output_jpeg: &Path) -> Result<P
         let ts = duration_secs * frac;
         let frame_out = temp_dir.join(format!("f_{idx}.jpg"));
         // Placing `-ss` BEFORE `-i` performs fast keyframe-only input seeking (~50 ms even on 4 GB files!).
-        let status = Command::new("ffmpeg")
+        let status = Command::new(&ffmpeg_bin)
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -261,7 +269,7 @@ pub fn generate_contact_sheet(video_path: &Path, output_jpeg: &Path) -> Result<P
 
     // Stitch extracted frames into a single 3x2 grid JPEG (~768x512, ~40-60 KB).
     let pattern = temp_dir.join("f_%d.jpg");
-    let status = Command::new("ffmpeg")
+    let status = Command::new(&ffmpeg_bin)
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(&pattern)
         .args(["-vf", "tile=3x2", "-q:v", "6", "-y"])
@@ -278,16 +286,88 @@ pub fn generate_contact_sheet(video_path: &Path, output_jpeg: &Path) -> Result<P
     Ok(output_jpeg.to_path_buf())
 }
 
+/// Locate the `ffmpeg` binary on `PATH` or common Windows install locations (WinGet, Chocolatey, `C:\ffmpeg\bin`).
+pub fn find_ffmpeg_binary() -> Option<PathBuf> {
+    find_media_tool("ffmpeg")
+}
+
+/// Locate the `ffprobe` binary on `PATH` or common Windows install locations.
+pub fn find_ffprobe_binary() -> Option<PathBuf> {
+    find_media_tool("ffprobe")
+}
+
 pub fn is_ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
+    find_ffmpeg_binary().is_some()
+}
+
+fn find_media_tool(base_name: &str) -> Option<PathBuf> {
+    if Command::new(base_name)
         .arg("-version")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+    {
+        return Some(PathBuf::from(base_name));
+    }
+
+    let exe_name = if cfg!(windows) {
+        format!("{base_name}.exe")
+    } else {
+        base_name.to_string()
+    };
+
+    let mut direct_candidates = vec![
+        PathBuf::from(r"C:\ffmpeg\bin").join(&exe_name),
+        PathBuf::from(r"C:\ProgramData\chocolatey\bin").join(&exe_name),
+        PathBuf::from("/usr/local/bin").join(&exe_name),
+        PathBuf::from("/opt/homebrew/bin").join(&exe_name),
+    ];
+
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let local_pb = PathBuf::from(&local);
+        direct_candidates.push(
+            local_pb
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join(&exe_name),
+        );
+
+        for candidate in &direct_candidates {
+            if candidate.is_file() {
+                return Some(candidate.clone());
+            }
+        }
+
+        // Bounded scan under WinGet Packages (depth <= 4) for `Gyan.FFmpeg` / `BtbN.FFmpeg`.
+        let winget_pkgs = local_pb.join("Microsoft").join("WinGet").join("Packages");
+        if winget_pkgs.is_dir() {
+            for entry in walkdir::WalkDir::new(winget_pkgs)
+                .max_depth(4)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+                .take(1024)
+            {
+                if entry.file_type().is_file()
+                    && entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&exe_name)
+                {
+                    return Some(entry.into_path());
+                }
+            }
+        }
+        return None;
+    }
+
+    direct_candidates.into_iter().find(|c| c.is_file())
 }
 
 fn probe_duration_secs(video_path: &Path) -> Option<f64> {
-    let out = Command::new("ffprobe")
+    let ffprobe_bin = find_ffprobe_binary()?;
+    let out = Command::new(ffprobe_bin)
         .args([
             "-v",
             "error",

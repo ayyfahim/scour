@@ -221,6 +221,7 @@ fn walk_dir(
     let mut child_dirs: Vec<PathBuf> = Vec::new();
     let mut newest_touch: Option<DateTime<Utc>> = effective_touch_time(&meta);
     let is_cloud_synced = cloud_roots.iter().any(|r| dir.starts_with(r));
+    let mut contains_precious_vault = false;
 
     let entries = match fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -315,17 +316,25 @@ fn walk_dir(
                 .map(|e| e.to_lowercase())
                 .unwrap_or_else(|| "none".to_string());
 
+            if guard.is_precious_vault_ext(&ext) {
+                contains_precious_vault = true;
+            }
+
             *extension_counts.entry(ext.clone()).or_insert(0) += 1;
             *extension_bytes.entry(ext.clone()).or_insert(0) += counted_size;
 
             // Collect free neighbor clues (never reading file contents here).
+            let is_thumb_clue = fname_lower.contains("thumbnail")
+                || fname_lower.starts_with("thumb_")
+                || fname_lower.starts_with("thumb-")
+                || fname_lower == "thumbs.db";
             if neighbor_clues.len() < 12
                 && (NOTABLE_EXACT_NAMES.contains(&fname_lower.as_str())
                     || NOTABLE_EXTENSIONS.contains(&ext.as_str())
                     || fname_lower.starts_with("img_")
                     || fname_lower.starts_with("vid_")
                     || fname_lower.starts_with("dsc_")
-                    || fname_lower.contains("thumb"))
+                    || is_thumb_clue)
             {
                 neighbor_clues.push(fname.clone());
             }
@@ -380,6 +389,7 @@ fn walk_dir(
         top_files,
         last_touched: newest_touch,
         is_cloud_synced,
+        contains_precious_vault,
         child_dirs,
     };
 

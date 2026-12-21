@@ -50,7 +50,7 @@ pub fn detect_structural_caches(
     let now = Utc::now();
 
     for dir in dirs {
-        if guard.check_protected(dir).is_some() {
+        if guard.check_protected(dir).is_some() || guard.check_precious_vault(dir).is_some() {
             continue;
         }
         if is_under_claimed(dir, &claimed_roots) {
@@ -93,7 +93,7 @@ pub fn detect_structural_caches(
         let dump_items = detect_verified_crash_dumps(dir, guard, min_candidate_bytes);
         candidates.extend(dump_items);
 
-        // 4. Universal `CACHEDIR.TAG` (exact 43-byte signature, with safety checks)
+        // 4. Universal `CACHEDIR.TAG` (exact 43-byte signature, with safety checks & active-build age gate)
         if has_valid_cachedir_tag(dir)
             && guard.check_appdata_guard(dir).is_none()
             && !dir_contains_precious_markers(dir)
@@ -101,16 +101,37 @@ pub fn detect_structural_caches(
             let (size, count, touched) = measure_dir(dir);
             if size >= min_candidate_bytes {
                 claimed_roots.insert(dir.clone());
+                let age_days = touched.map(|dt| (now - dt).num_days().max(0));
+                let is_active = dev_artifact_min_age_days > 0
+                    && age_days
+                        .map(|d| d < dev_artifact_min_age_days)
+                        .unwrap_or(true);
+                let (confidence, reason) = if is_active {
+                    let age_label = age_days
+                        .map(|d| format!("{}d ago", d))
+                        .unwrap_or_else(|| "recently".to_string());
+                    (
+                        Confidence::RebuildableWarning,
+                        format!(
+                            "Valid CACHEDIR.TAG, but recently active ({}) — removing will trigger a rebuild",
+                            age_label
+                        ),
+                    )
+                } else {
+                    (
+                        Confidence::HighSafe,
+                        "Valid CACHEDIR.TAG signature (regenerable application cache)".to_string(),
+                    )
+                };
                 candidates.push(CleanupCandidate {
                     id: Uuid::new_v4().to_string(),
                     path: dir.clone(),
                     size_bytes: size,
                     file_count: count,
                     layer: DetectionLayer::StructuralFingerprint,
-                    confidence: Confidence::HighSafe,
+                    confidence,
                     category: "cachedir_tag".to_string(),
-                    reason: "Valid CACHEDIR.TAG signature (regenerable application cache)"
-                        .to_string(),
+                    reason,
                     last_touched: touched,
                     is_cloud_synced: false,
                     video_deep_scan_eligible: false,

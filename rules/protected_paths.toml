@@ -16,6 +16,9 @@ paths = [
     "\\Boot",
     "\\Documents and Settings",
     "\\$WinREAgent",
+    "\\WpSystem",
+    "\\WindowsApps",
+    "\\WUDownloadCache",
 ]
 
 [unix_protected_trees]
@@ -78,4 +81,18 @@ extensions = [
     "p12",
     "sav",
     "save",
+]
+
+[precious_vault_extensions]
+# Virtual machine disks (WSL/Hyper-V/VMware/QEMU) and encrypted vaults (VeraCrypt/TrueCrypt/KeePass).
+# Directories directly holding these files are hard-protected from Layer 2 and AI cleanup suggestions.
+extensions = [
+    "vhdx",
+    "vhd",
+    "vmdk",
+    "vdi",
+    "qcow2",
+    "hc",
+    "tc",
+    "kdbx",
 ]

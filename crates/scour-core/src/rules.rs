@@ -72,10 +72,10 @@ pub fn evaluate_rules(
             if !target.exists() {
                 continue;
             }
-            if guard.check_protected(&target).is_some() {
-                continue;
-            }
-            if guard.check_appdata_guard(&target).is_some() {
+            if guard.check_protected(&target).is_some()
+                || guard.check_appdata_guard(&target).is_some()
+                || guard.check_precious_vault(&target).is_some()
+            {
                 continue;
             }
 

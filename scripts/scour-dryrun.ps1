@@ -41,7 +41,7 @@ $ErrorActionPreference = "Continue"
 # ==============================================================================
 # Constants (Synced 1:1 with crates/scour-core)
 # ==============================================================================
-$SCRIPT_VERSION = "0.1.0"
+$SCRIPT_VERSION = "0.2.0"
 
 # Win32 file attributes (checked BEFORE ever opening any file so OneDrive never hydrates!)
 $ATTR_REPARSE_POINT          = 0x00000400
@@ -71,7 +71,10 @@ $PROTECTED_WIN_TREES = @(
     "\perflogs",
     "\boot",
     "\documents and settings",
-    "\`$winreagent"
+    "\`$winreagent",
+    "\wpsystem",
+    "\windowsapps",
+    "\wudownloadcache"
 )
 
 $APPDATA_NEVER_TOUCH_NAMES = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -85,6 +88,11 @@ foreach ($n in @(
 $APPDATA_NEVER_TOUCH_EXTS = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($e in @(".exe", ".dll", ".sys", ".sqlite", ".sqlite3", ".db", ".kdbx", ".pem", ".key", ".pfx", ".p12", ".sav", ".save")) {
     [void]$APPDATA_NEVER_TOUCH_EXTS.Add($e)
+}
+
+$PRECIOUS_VAULT_EXTS = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($e in @(".vhdx", ".vhd", ".vmdk", ".vdi", ".qcow2", ".hc", ".tc", ".kdbx")) {
+    [void]$PRECIOUS_VAULT_EXTS.Add($e)
 }
 
 $BUILTIN_VENDOR_IGNORE = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -141,7 +149,11 @@ $KNOWN_CAMERAS = @(
     @("canon", "Canon"),
     @("nikon", "Nikon"),
     @("gopro", "GoPro"),
-    @("dji", "DJI")
+    @("com.dji", "DJI"),
+    @("djmd", "DJI"),
+    @("dji.", "DJI"),
+    @("dji ", "DJI"),
+    @("dji_", "DJI")
 )
 
 $CURRENT_USER = $env:USERNAME
@@ -310,6 +322,49 @@ function Test-ScourAppDataBlocked {
         }
     } catch {
         return $true # Fail closed on unreadable AppData dir
+    }
+
+    return $false
+}
+
+function Test-ScourPreciousVault {
+    param([string]$FullPath)
+    if ([string]::IsNullOrWhiteSpace($FullPath)) { return $false }
+
+    $ext = [System.IO.Path]::GetExtension($FullPath)
+    if (-not [string]::IsNullOrEmpty($ext) -and $PRECIOUS_VAULT_EXTS.Contains($ext)) {
+        return $true
+    }
+
+    try {
+        if ([System.IO.Directory]::Exists($FullPath)) {
+            $stack = New-Object 'System.Collections.Generic.Stack[object]'
+            $stack.Push(@($FullPath, 0))
+            $checked = 0
+            while ($stack.Count -gt 0 -and $checked -lt 512) {
+                $pair = $stack.Pop()
+                $cur = [string]$pair[0]
+                $depth = [int]$pair[1]
+                $di = New-Object System.IO.DirectoryInfo($cur)
+                foreach ($entry in $di.EnumerateFileSystemInfos()) {
+                    $checked++
+                    if ($checked -gt 512) { break }
+                    $attrs = [int]$entry.Attributes
+                    if (($attrs -band $ATTR_REPARSE_POINT) -ne 0) { continue }
+                    if ($entry -is [System.IO.DirectoryInfo]) {
+                        if ($depth -lt 1) {
+                            $stack.Push(@($entry.FullName, ($depth + 1)))
+                        }
+                    } else {
+                        if ($PRECIOUS_VAULT_EXTS.Contains($entry.Extension)) {
+                            return $true
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        return $true # Fail closed on unreadable dir
     }
 
     return $false
@@ -487,9 +542,10 @@ function Test-DirHasPreciousMarkers {
 }
 
 function Measure-DirSafe {
-    param([string]$DirPath, [int]$MaxFiles = 40000)
+    param([string]$DirPath, [int]$MaxFiles = 200000)
     $totalBytes = [long]0
     $fileCount = [long]0
+    $dirCount = [long]0
     $newestUtc = $null
     $skippedCloud = 0
     $skippedReparse = 0
@@ -498,6 +554,7 @@ function Measure-DirSafe {
     $stack.Push($DirPath)
     while ($stack.Count -gt 0 -and $fileCount -lt $MaxFiles) {
         $cur = $stack.Pop()
+        $dirCount++
         try {
             $di = New-Object System.IO.DirectoryInfo($cur)
             foreach ($entry in $di.EnumerateFileSystemInfos()) {
@@ -528,6 +585,7 @@ function Measure-DirSafe {
     return [PSCustomObject]@{
         SizeBytes      = $totalBytes
         FileCount      = $fileCount
+        DirCount       = $dirCount
         NewestUtc      = $newestUtc
         SkippedCloud   = $skippedCloud
         SkippedReparse = $skippedReparse
@@ -619,7 +677,7 @@ function Get-VideoContainerMeta {
                                 }
                             }
                         }
-                        if ($text.Contains("location.iso6709") -or $text.Contains("gps")) {
+                        if ($text.Contains("location.iso6709") -or $text.Contains("gpslatitude") -or $text.Contains("com.apple.quicktime.location")) {
                             $result.HasGpsTag = $true
                         }
                     }
@@ -679,19 +737,34 @@ function Invoke-Layer1KnownRules {
             (Join-SafePath $env:LOCALAPPDATA "Microsoft\Windows\WER\ReportArchive"),
             (Join-SafePath $env:LOCALAPPDATA "Microsoft\Windows\WER\ReportQueue")
         )},
-        @{ Id="chrome-cache"; Name="Google Chrome Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("chrome"); LockRel="..\..\lockfile"; Paths=@(
-            (Join-SafePath $env:LOCALAPPDATA "Google\Chrome\User Data\*\Cache\Cache_Data"),
+        @{ Id="chrome-http-cache"; Name="Google Chrome HTTP Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("chrome"); LockRel="..\..\..\lockfile"; Paths=@(
+            (Join-SafePath $env:LOCALAPPDATA "Google\Chrome\User Data\*\Cache\Cache_Data")
+        )},
+        @{ Id="chrome-cache"; Name="Google Chrome Code & GPU Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("chrome"); LockRel="..\..\lockfile"; Paths=@(
             (Join-SafePath $env:LOCALAPPDATA "Google\Chrome\User Data\*\Code Cache"),
             (Join-SafePath $env:LOCALAPPDATA "Google\Chrome\User Data\*\GPUCache")
         )},
-        @{ Id="edge-cache"; Name="Microsoft Edge Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("msedge"); LockRel="..\..\lockfile"; Paths=@(
-            (Join-SafePath $env:LOCALAPPDATA "Microsoft\Edge\User Data\*\Cache\Cache_Data"),
+        @{ Id="chrome-shader-cache"; Name="Google Chrome Shader Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("chrome"); LockRel="..\lockfile"; Paths=@(
+            (Join-SafePath $env:LOCALAPPDATA "Google\Chrome\User Data\ShaderCache"),
+            (Join-SafePath $env:LOCALAPPDATA "Google\Chrome\User Data\GrShaderCache")
+        )},
+        @{ Id="edge-http-cache"; Name="Microsoft Edge HTTP Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("msedge"); LockRel="..\..\..\lockfile"; Paths=@(
+            (Join-SafePath $env:LOCALAPPDATA "Microsoft\Edge\User Data\*\Cache\Cache_Data")
+        )},
+        @{ Id="edge-cache"; Name="Microsoft Edge Code & GPU Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("msedge"); LockRel="..\..\lockfile"; Paths=@(
             (Join-SafePath $env:LOCALAPPDATA "Microsoft\Edge\User Data\*\Code Cache"),
             (Join-SafePath $env:LOCALAPPDATA "Microsoft\Edge\User Data\*\GPUCache")
         )},
-        @{ Id="brave-cache"; Name="Brave Browser Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("brave"); LockRel="..\..\lockfile"; Paths=@(
-            (Join-SafePath $env:LOCALAPPDATA "BraveSoftware\Brave-Browser\User Data\*\Cache\Cache_Data"),
-            (Join-SafePath $env:LOCALAPPDATA "BraveSoftware\Brave-Browser\User Data\*\Code Cache")
+        @{ Id="edge-shader-cache"; Name="Microsoft Edge Shader Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("msedge"); LockRel="..\lockfile"; Paths=@(
+            (Join-SafePath $env:LOCALAPPDATA "Microsoft\Edge\User Data\ShaderCache"),
+            (Join-SafePath $env:LOCALAPPDATA "Microsoft\Edge\User Data\GrShaderCache")
+        )},
+        @{ Id="brave-http-cache"; Name="Brave Browser HTTP Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("brave"); LockRel="..\..\..\lockfile"; Paths=@(
+            (Join-SafePath $env:LOCALAPPDATA "BraveSoftware\Brave-Browser\User Data\*\Cache\Cache_Data")
+        )},
+        @{ Id="brave-cache"; Name="Brave Browser Code & GPU Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("brave"); LockRel="..\..\lockfile"; Paths=@(
+            (Join-SafePath $env:LOCALAPPDATA "BraveSoftware\Brave-Browser\User Data\*\Code Cache"),
+            (Join-SafePath $env:LOCALAPPDATA "BraveSoftware\Brave-Browser\User Data\*\GPUCache")
         )},
         @{ Id="firefox-cache"; Name="Firefox Disk & Startup Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("firefox"); LockRel=""; Paths=@(
             (Join-SafePath $env:LOCALAPPDATA "Mozilla\Firefox\Profiles\*\cache2"),
@@ -770,6 +843,7 @@ function Invoke-Layer1KnownRules {
         foreach ($target in $expanded) {
             if (Test-ScourProtectedPath -RawPath $target) { continue }
             if (Test-ScourAppDataBlocked -FullPath $target) { continue }
+            if (Test-ScourPreciousVault -FullPath $target) { continue }
 
             $lockFull = ""
             if (-not [string]::IsNullOrEmpty($rule.LockRel)) {
@@ -871,6 +945,7 @@ function Invoke-Layer4OrphanAppData {
                 if (([int]$sub.Attributes -band $ATTR_REPARSE_POINT) -ne 0) { continue }
                 if (Test-ScourProtectedPath -RawPath $sub.FullName) { continue }
                 if (Test-ScourAppDataBlocked -FullPath $sub.FullName) { continue }
+                if (Test-ScourPreciousVault -FullPath $sub.FullName) { continue }
                 if ($BUILTIN_VENDOR_IGNORE.Contains($sub.Name)) { continue }
 
                 $norm = ([regex]::Replace($sub.Name, "[^a-zA-Z0-9]", "")).ToLowerInvariant()
@@ -909,7 +984,7 @@ function Invoke-Layer4OrphanAppData {
 }
 
 # ==============================================================================
-# Layer 2 Scanner Helper (Runs on both user roots and bounded AppData depth 4)
+# Layer 2 Scanner Helper (Runs inline during scan and on bounded AppData depth 4)
 # ==============================================================================
 function Inspect-DirFingerprints {
     param(
@@ -917,11 +992,16 @@ function Inspect-DirFingerprints {
         [long]$MinCandidateBytes,
         [int]$DevMinAgeDays,
         [System.Collections.Generic.HashSet[string]]$ClaimedSet,
-        [System.Collections.Generic.List[object]]$OutList
+        [System.Collections.Generic.List[object]]$OutList,
+        [long]$KnownSizeBytes = -1,
+        [long]$KnownFileCount = -1,
+        $KnownNewestUtc = $null,
+        [bool]$SkipDumpEnum = $false
     )
-    if (Test-ScourProtectedPath -RawPath $DirPath) { return }
+    if (Test-ScourProtectedPath -RawPath $DirPath) { return $false }
+    if (Test-ScourPreciousVault -FullPath $DirPath) { return $false }
     foreach ($c in $ClaimedSet) {
-        if ($DirPath.StartsWith($c, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        if ($DirPath.StartsWith($c, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
     }
 
     $now = [DateTime]::UtcNow
@@ -930,19 +1010,29 @@ function Inspect-DirFingerprints {
     $chromeKind = Get-ChromiumCacheKind -DirPath $DirPath
     if ($null -ne $chromeKind) {
         if ((-not (Test-ScourAppDataBlocked -FullPath $DirPath)) -and (Test-ChromiumParentUnlocked -CacheDir $DirPath)) {
-            $m = Measure-DirSafe -DirPath $DirPath
-            if ($m.SizeBytes -ge $MinCandidateBytes) {
+            $sz = $KnownSizeBytes
+            $fc = $KnownFileCount
+            $nt = $KnownNewestUtc
+            if ($sz -lt 0) {
+                $m = Measure-DirSafe -DirPath $DirPath
+                $sz = $m.SizeBytes
+                $fc = $m.FileCount
+                $nt = $m.NewestUtc
+            }
+            if ($sz -ge $MinCandidateBytes) {
+                $ageDays = if ($null -ne $nt) { [int][Math]::Max(0, ($now - $nt).TotalDays) } else { $null }
                 [void]$ClaimedSet.Add($DirPath)
                 $OutList.Add([PSCustomObject]@{
                     category        = "chromium_cache"
                     confidence      = "high_safe"
                     anonymized_path = Format-AnonymizedPath -PathStr $DirPath
-                    size_bytes      = $m.SizeBytes
-                    size_human      = Format-Bytes -Bytes $m.SizeBytes
-                    file_count      = $m.FileCount
+                    size_bytes      = $sz
+                    size_human      = Format-Bytes -Bytes $sz
+                    file_count      = $fc
+                    untouched_days  = $ageDays
                     reason          = "Byte-verified $chromeKind cache (magic header confirmed)"
                 })
-                return
+                return $true
             }
         }
     }
@@ -964,6 +1054,8 @@ function Inspect-DirFingerprints {
                 $pdi = New-Object System.IO.DirectoryInfo($pkgDir)
                 foreach ($f in $pdi.EnumerateFiles("*.nupkg")) {
                     if ($f.Name.ToLowerInvariant() -ne $keepPkg -and $f.Length -ge $MinCandidateBytes) {
+                        $ft = Get-EffectiveTouchUtc -Item $f
+                        $fAge = if ($null -ne $ft) { [int][Math]::Max(0, ($now - $ft).TotalDays) } else { $null }
                         $OutList.Add([PSCustomObject]@{
                             category        = "squirrel_old_package"
                             confidence      = "high_safe"
@@ -971,6 +1063,7 @@ function Inspect-DirFingerprints {
                             size_bytes      = $f.Length
                             size_human      = Format-Bytes -Bytes $f.Length
                             file_count      = 1
+                            untouched_days  = $fAge
                             reason          = "Superseded Squirrel/Velopack update package (latest $keepPkg preserved)"
                         })
                     }
@@ -980,48 +1073,71 @@ function Inspect-DirFingerprints {
     }
 
     # 3. Byte-verified Windows Crash Dumps (`MDMP` / `PAGEDU64` / `PAGEDUMP`)
-    try {
-        $di = New-Object System.IO.DirectoryInfo($DirPath)
-        foreach ($f in $di.EnumerateFiles()) {
-            $ext = $f.Extension.ToLowerInvariant()
-            if ($ext -eq ".dmp" -or $ext -eq ".mdmp" -or $ext -eq ".hdmp") {
-                if ($f.Length -ge $MinCandidateBytes -and (Test-VerifiedCrashDump -FilePath $f.FullName)) {
-                    $OutList.Add([PSCustomObject]@{
-                        category        = "crash_dump"
-                        confidence      = "high_safe"
-                        anonymized_path = Format-AnonymizedPath -PathStr $f.FullName
-                        size_bytes      = $f.Length
-                        size_human      = Format-Bytes -Bytes $f.Length
-                        file_count      = 1
-                        reason          = "Byte-verified Windows crash dump (MDMP/PAGEDUMP magic header)"
-                    })
+    if (-not $SkipDumpEnum) {
+        try {
+            $di = New-Object System.IO.DirectoryInfo($DirPath)
+            foreach ($f in $di.EnumerateFiles()) {
+                $ext = $f.Extension.ToLowerInvariant()
+                if ($ext -eq ".dmp" -or $ext -eq ".mdmp" -or $ext -eq ".hdmp") {
+                    if ($f.Length -ge $MinCandidateBytes -and (Test-VerifiedCrashDump -FilePath $f.FullName)) {
+                        $ft = Get-EffectiveTouchUtc -Item $f
+                        $fAge = if ($null -ne $ft) { [int][Math]::Max(0, ($now - $ft).TotalDays) } else { $null }
+                        $OutList.Add([PSCustomObject]@{
+                            category        = "crash_dump"
+                            confidence      = "high_safe"
+                            anonymized_path = Format-AnonymizedPath -PathStr $f.FullName
+                            size_bytes      = $f.Length
+                            size_human      = Format-Bytes -Bytes $f.Length
+                            file_count      = 1
+                            untouched_days  = $fAge
+                            reason          = "Byte-verified Windows crash dump (MDMP/PAGEDUMP magic header)"
+                        })
+                    }
                 }
             }
-        }
-    } catch {}
+        } catch {}
+    }
 
-    # 4. Universal CACHEDIR.TAG (43-byte exact signature)
+    # 4. Universal CACHEDIR.TAG (43-byte exact signature, age-gated for active build caches)
     if ((Test-ValidCachedirTag -DirPath $DirPath) -and (-not (Test-ScourAppDataBlocked -FullPath $DirPath)) -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) {
-        $m = Measure-DirSafe -DirPath $DirPath
-        if ($m.SizeBytes -ge $MinCandidateBytes) {
+        $sz = $KnownSizeBytes
+        $fc = $KnownFileCount
+        $nt = $KnownNewestUtc
+        if ($sz -lt 0) {
+            $m = Measure-DirSafe -DirPath $DirPath
+            $sz = $m.SizeBytes
+            $fc = $m.FileCount
+            $nt = $m.NewestUtc
+        }
+        if ($sz -ge $MinCandidateBytes) {
+            $ageDays = if ($null -ne $nt) { [int][Math]::Max(0, ($now - $nt).TotalDays) } else { $null }
+            $isActive = ($DevMinAgeDays -gt 0) -and (($null -eq $ageDays) -or ($ageDays -lt $DevMinAgeDays))
+            $tagConfidence = if ($isActive) { "rebuildable_warning" } else { "high_safe" }
+            $tagReason = if ($isActive) {
+                $ageLbl = if ($null -ne $ageDays) { "${ageDays}d ago" } else { "recently" }
+                "Valid CACHEDIR.TAG, but recently active ($ageLbl) -- removing will trigger a rebuild"
+            } else {
+                "Valid 43-byte CACHEDIR.TAG signature (regenerable application cache)"
+            }
             [void]$ClaimedSet.Add($DirPath)
             $OutList.Add([PSCustomObject]@{
                 category        = "cachedir_tag"
-                confidence      = "high_safe"
+                confidence      = $tagConfidence
                 anonymized_path = Format-AnonymizedPath -PathStr $DirPath
-                size_bytes      = $m.SizeBytes
-                size_human      = Format-Bytes -Bytes $m.SizeBytes
-                file_count      = $m.FileCount
-                reason          = "Valid 43-byte CACHEDIR.TAG signature"
+                size_bytes      = $sz
+                size_human      = Format-Bytes -Bytes $sz
+                file_count      = $fc
+                untouched_days  = $ageDays
+                reason          = $tagReason
             })
-            return
+            return $true
         }
     }
 
     # 5. Anchored, age-gated dev & game-engine build directories
     $leaf = Split-Path -Leaf $DirPath
     $parent = Split-Path -Parent $DirPath
-    if ([string]::IsNullOrEmpty($parent)) { return }
+    if ([string]::IsNullOrEmpty($parent)) { return $false }
 
     $devCat = $null
     $devReason = $null
@@ -1042,7 +1158,7 @@ function Inspect-DirFingerprints {
             $devReason = "Rebuildable Rust Cargo build directory (anchored by Cargo.toml)"
         }
     } elseif ($leaf -ceq ".venv" -or $leaf -ceq "venv") {
-        if ([System.IO.File]::Exists((Join-Path $DirPath "pyvenv.cfg")) -and ([System.IO.File]::Exists((Join-Path $parent "pyproject.toml")) -or [System.IO.File]::Exists((Join-Path $parent "requirements.txt")))) {
+        if ([System.IO.File]::Exists((Join-Path $DirPath "pyvenv.cfg")) -and ([System.IO.File]::Exists((Join-Path $parent "pyproject.toml")) -or [System.IO.File]::Exists((Join-Path $parent "requirements.txt")) -or [System.IO.File]::Exists((Join-Path $parent "uv.lock")))) {
             $devCat = "dev_python_venv"
             $devReason = "Rebuildable Python virtual environment (pyvenv.cfg + project manifest)"
         }
@@ -1066,29 +1182,74 @@ function Inspect-DirFingerprints {
     }
 
     if ($null -ne $devCat -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) {
-        $m = Measure-DirSafe -DirPath $DirPath
-        if ($m.SizeBytes -ge $MinCandidateBytes -and $null -ne $m.NewestUtc) {
-            $ageDays = [int][Math]::Max(0, ($now - $m.NewestUtc).TotalDays)
+        $sz = $KnownSizeBytes
+        $fc = $KnownFileCount
+        $nt = $KnownNewestUtc
+        if ($sz -lt 0) {
+            $m = Measure-DirSafe -DirPath $DirPath
+            $sz = $m.SizeBytes
+            $fc = $m.FileCount
+            $nt = $m.NewestUtc
+        }
+        if ($sz -ge $MinCandidateBytes -and $null -ne $nt) {
+            $ageDays = [int][Math]::Max(0, ($now - $nt).TotalDays)
             if ($ageDays -ge $DevMinAgeDays) {
                 [void]$ClaimedSet.Add($DirPath)
                 $OutList.Add([PSCustomObject]@{
                     category        = $devCat
                     confidence      = "rebuildable_warning"
                     anonymized_path = Format-AnonymizedPath -PathStr $DirPath
-                    size_bytes      = $m.SizeBytes
-                    size_human      = Format-Bytes -Bytes $m.SizeBytes
-                    file_count      = $m.FileCount
+                    size_bytes      = $sz
+                    size_human      = Format-Bytes -Bytes $sz
+                    file_count      = $fc
                     untouched_days  = $ageDays
                     reason          = $devReason
                 })
+                return $true
             }
         }
     }
+
+    return $false
 }
 
 # ==============================================================================
-# Trap-Proof Recursive Directory Scanner (Mirrors crates/scour-core/src/scanner.rs)
+# Trap-Proof Single-Pass Directory Scanner + Inline Layer 2 (Mirrors scanner.rs)
 # ==============================================================================
+function Test-FastPrunableCacheDir {
+    param([string]$DirPath, [string]$LeafName, [string]$ParentPath)
+    if (Test-ScourPreciousVault -FullPath $DirPath) { return $false }
+
+    # Byte-verified Chromium cache or valid CACHEDIR.TAG (O(1) stat + header read)
+    if ($null -ne (Get-ChromiumCacheKind -DirPath $DirPath)) {
+        return (-not (Test-ScourAppDataBlocked -FullPath $DirPath))
+    }
+    if ((Test-ValidCachedirTag -DirPath $DirPath) -and (-not (Test-ScourAppDataBlocked -FullPath $DirPath)) -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) {
+        return $true
+    }
+
+    if ([string]::IsNullOrEmpty($ParentPath)) { return $false }
+    if ($LeafName -ceq "node_modules") {
+        $hasPkg = [System.IO.File]::Exists((Join-Path $ParentPath "package.json"))
+        $hasLock = [System.IO.File]::Exists((Join-Path $ParentPath "package-lock.json")) -or
+                   [System.IO.File]::Exists((Join-Path $ParentPath "pnpm-lock.yaml")) -or
+                   [System.IO.File]::Exists((Join-Path $ParentPath "yarn.lock")) -or
+                   [System.IO.File]::Exists((Join-Path $ParentPath "bun.lock")) -or
+                   [System.IO.File]::Exists((Join-Path $ParentPath "bun.lockb"))
+        if ($hasPkg -and $hasLock -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) { return $true }
+    } elseif ($LeafName -ceq "target") {
+        if ([System.IO.File]::Exists((Join-Path $ParentPath "Cargo.toml")) -and [System.IO.File]::Exists((Join-Path $DirPath ".rustc_info.json")) -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) {
+            return $true
+        }
+    } elseif ($LeafName -ceq ".venv" -or $LeafName -ceq "venv") {
+        if ([System.IO.File]::Exists((Join-Path $DirPath "pyvenv.cfg")) -and ([System.IO.File]::Exists((Join-Path $ParentPath "pyproject.toml")) -or [System.IO.File]::Exists((Join-Path $ParentPath "requirements.txt")) -or [System.IO.File]::Exists((Join-Path $ParentPath "uv.lock"))) -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
 function Invoke-ScourWalkDir {
     param(
         [string]$DirPath,
@@ -1096,12 +1257,15 @@ function Invoke-ScourWalkDir {
         [int]$MaxDepthLimit,
         [long]$MinFolderBytes,
         [long]$MinLargeFileBytes,
+        [long]$MinCandidateBytes,
+        [int]$DevMinAgeDays,
         [AllowNull()][AllowEmptyCollection()][string[]]$CloudRoots,
         [hashtable]$Stats,
         [System.Collections.Generic.List[object]]$FolderSummaries,
         [System.Collections.Generic.List[object]]$VideoProbes,
         [System.Collections.Generic.List[object]]$AmbiguousVideos,
-        [System.Collections.Generic.List[string]]$VisitedDirsList
+        [System.Collections.Generic.HashSet[string]]$ClaimedSet,
+        [System.Collections.Generic.List[object]]$Layer2List
     )
 
     if ($Depth -gt $MaxDepthLimit) { return $null }
@@ -1128,8 +1292,77 @@ function Invoke-ScourWalkDir {
         return $null
     }
 
+    $leafName = $di.Name
+    $parentPath = if ($null -ne $di.Parent) { $di.Parent.FullName } else { "" }
+
+    # Fast-prune `.git` internals in one tight .NET loop (accurate parent sizing without 256+ PS frames)
+    if ($leafName -ceq ".git") {
+        $m = Measure-DirSafe -DirPath $DirPath
+        $Stats.dirs_scanned += $m.DirCount
+        $Stats.files_scanned += $m.FileCount
+        $Stats.total_bytes_seen += $m.SizeBytes
+        $Stats.skipped_cloud_placeholders += $m.SkippedCloud
+        $Stats.skipped_reparse_or_symlink += $m.SkippedReparse
+        return [PSCustomObject]@{
+            TotalSize   = $m.SizeBytes
+            FileCount   = $m.FileCount
+            NewestTouch = $m.NewestUtc
+        }
+    }
+
+    # Fast-prune verified whole-dir caches & dev artifacts (measure once, emit Layer 2 inline, skip deep sub-walk)
+    if (Test-FastPrunableCacheDir -DirPath $DirPath -LeafName $leafName -ParentPath $parentPath) {
+        $m = Measure-DirSafe -DirPath $DirPath
+        $Stats.dirs_scanned += $m.DirCount
+        $Stats.files_scanned += $m.FileCount
+        $Stats.total_bytes_seen += $m.SizeBytes
+        $Stats.skipped_cloud_placeholders += $m.SkippedCloud
+        $Stats.skipped_reparse_or_symlink += $m.SkippedReparse
+
+        [void](Inspect-DirFingerprints `
+            -DirPath $DirPath `
+            -MinCandidateBytes $MinCandidateBytes `
+            -DevMinAgeDays $DevMinAgeDays `
+            -ClaimedSet $ClaimedSet `
+            -OutList $Layer2List `
+            -KnownSizeBytes $m.SizeBytes `
+            -KnownFileCount $m.FileCount `
+            -KnownNewestUtc $m.NewestUtc `
+            -SkipDumpEnum $true)
+
+        if ($m.SizeBytes -ge $MinFolderBytes) {
+            $nowFast = [DateTime]::UtcNow
+            $ageDaysFast = if ($null -ne $m.NewestUtc) { [int][Math]::Max(0, ($nowFast - $m.NewestUtc).TotalDays) } else { $null }
+            $ageTextFast = if ($null -ne $ageDaysFast) { "untouched ${ageDaysFast}d" } else { "age unknown" }
+            $isCloudFast = Test-UnderCloudRoot -FullPath $DirPath -CloudRoots $CloudRoots
+            $cloudTagFast = if ($isCloudFast) { " [CLOUD_SYNCED]" } else { "" }
+            $anonFast = Format-AnonymizedPath -PathStr $DirPath
+            $promptFast = "{0} -- {1} -- {2} files, 0 subdirs (pruned cache/build dir) -- {3}{4}" -f $anonFast, (Format-Bytes -Bytes $m.SizeBytes), $m.FileCount, $ageTextFast, $cloudTagFast
+
+            $FolderSummaries.Add([PSCustomObject]@{
+                anonymized_path         = $anonFast
+                total_size_bytes        = $m.SizeBytes
+                total_size_human        = Format-Bytes -Bytes $m.SizeBytes
+                file_count              = $m.FileCount
+                subdir_count            = [long]0
+                depth                   = $Depth
+                untouched_days          = $ageDaysFast
+                is_cloud_synced         = $isCloudFast
+                contains_precious_vault = $false
+                neighbor_clues          = @()
+                top_files               = @()
+                ai_prompt_line          = $promptFast
+            })
+        }
+
+        return [PSCustomObject]@{
+            TotalSize   = $m.SizeBytes
+            FileCount   = $m.FileCount
+            NewestTouch = $m.NewestUtc
+        }
+    }
+
     $Stats.dirs_scanned++
-    $VisitedDirsList.Add($DirPath)
 
     $totalSize = [long]0
     $directSize = [long]0
@@ -1137,8 +1370,10 @@ function Invoke-ScourWalkDir {
     $subdirCount = [long]0
     $extCounts = @{}
     $neighborClues = New-Object 'System.Collections.Generic.List[string]'
+    $topFilesList = New-Object 'System.Collections.Generic.List[object]'
     $newestTouch = Get-EffectiveTouchUtc -Item $di
     $isCloudSynced = Test-UnderCloudRoot -FullPath $DirPath -CloudRoots $CloudRoots
+    $containsPreciousVault = $false
 
     $entries = $null
     try {
@@ -1149,6 +1384,7 @@ function Invoke-ScourWalkDir {
     }
 
     $largeVideosHere = New-Object 'System.Collections.Generic.List[object]'
+    $now = [DateTime]::UtcNow
 
     foreach ($entry in $entries) {
         $attrs = 0
@@ -1174,12 +1410,15 @@ function Invoke-ScourWalkDir {
                 -MaxDepthLimit $MaxDepthLimit `
                 -MinFolderBytes $MinFolderBytes `
                 -MinLargeFileBytes $MinLargeFileBytes `
+                -MinCandidateBytes $MinCandidateBytes `
+                -DevMinAgeDays $DevMinAgeDays `
                 -CloudRoots $CloudRoots `
                 -Stats $Stats `
                 -FolderSummaries $FolderSummaries `
                 -VideoProbes $VideoProbes `
                 -AmbiguousVideos $AmbiguousVideos `
-                -VisitedDirsList $VisitedDirsList
+                -ClaimedSet $ClaimedSet `
+                -Layer2List $Layer2List
 
             if ($null -ne $child) {
                 $totalSize += $child.TotalSize
@@ -1203,6 +1442,10 @@ function Invoke-ScourWalkDir {
             }
 
             $ext = $entry.Extension.ToLowerInvariant()
+            if ($PRECIOUS_VAULT_EXTS.Contains($ext)) {
+                $containsPreciousVault = $true
+            }
+
             $extKey = if ([string]::IsNullOrEmpty($ext)) { "none" } else { $ext.TrimStart('.') }
             if ($extCounts.ContainsKey($extKey)) {
                 $extCounts[$extKey] = [long]$extCounts[$extKey] + 1
@@ -1212,8 +1455,53 @@ function Invoke-ScourWalkDir {
 
             $lname = $entry.Name.ToLowerInvariant()
             if ($neighborClues.Count -lt 10) {
-                if ($NOTABLE_EXACT_NAMES.Contains($entry.Name) -or $NOTABLE_EXTS.Contains($ext) -or $lname.StartsWith("img_") -or $lname.StartsWith("vid_") -or $lname.StartsWith("dsc_") -or $lname.Contains("thumb")) {
+                $isThumbClue = $lname.Contains("thumbnail") -or $lname.StartsWith("thumb_") -or $lname.StartsWith("thumb-") -or $lname -eq "thumbs.db"
+                if ($NOTABLE_EXACT_NAMES.Contains($entry.Name) -or $NOTABLE_EXTS.Contains($ext) -or $lname.StartsWith("img_") -or $lname.StartsWith("vid_") -or $lname.StartsWith("dsc_") -or $isThumbClue) {
                     $neighborClues.Add($entry.Name)
+                }
+            }
+
+            # Inline Layer 2 crash dump detection (zero extra EnumerateFiles passes!)
+            if (($ext -eq ".dmp" -or $ext -eq ".mdmp" -or $ext -eq ".hdmp") -and $fSize -ge $MinCandidateBytes) {
+                if ((-not (Test-ScourProtectedPath -RawPath $entry.FullName)) -and (Test-VerifiedCrashDump -FilePath $entry.FullName)) {
+                    $dAge = if ($null -ne $t) { [int][Math]::Max(0, ($now - $t).TotalDays) } else { $null }
+                    $Layer2List.Add([PSCustomObject]@{
+                        category        = "crash_dump"
+                        confidence      = "high_safe"
+                        anonymized_path = Format-AnonymizedPath -PathStr $entry.FullName
+                        size_bytes      = $fSize
+                        size_human      = Format-Bytes -Bytes $fSize
+                        file_count      = 1
+                        untouched_days  = $dAge
+                        reason          = "Byte-verified Windows crash dump (MDMP/PAGEDUMP magic header)"
+                    })
+                }
+            }
+
+            # Track top 5 largest direct files (bounded insertion to keep memory tiny)
+            if ($fSize -ge 1048576) {
+                if ($topFilesList.Count -lt 5) {
+                    $topFilesList.Add([PSCustomObject]@{
+                        name       = $entry.Name
+                        size_bytes = $fSize
+                        size_human = Format-Bytes -Bytes $fSize
+                    })
+                } else {
+                    $minIdx = 0
+                    $minSz = [long]$topFilesList[0].size_bytes
+                    for ($ti = 1; $ti -lt $topFilesList.Count; $ti++) {
+                        if ([long]$topFilesList[$ti].size_bytes -lt $minSz) {
+                            $minSz = [long]$topFilesList[$ti].size_bytes
+                            $minIdx = $ti
+                        }
+                    }
+                    if ($fSize -gt $minSz) {
+                        $topFilesList[$minIdx] = [PSCustomObject]@{
+                            name       = $entry.Name
+                            size_bytes = $fSize
+                            size_human = Format-Bytes -Bytes $fSize
+                        }
+                    }
                 }
             }
 
@@ -1223,8 +1511,21 @@ function Invoke-ScourWalkDir {
         }
     }
 
+    # Inline Layer 2 check for Squirrel / Unity / Unreal using already-computed totals (zero re-walks!)
+    if ((-not $containsPreciousVault) -and ($leafName -ceq "Library" -or $leafName -ceq "Intermediate" -or $leafName -ceq "DerivedDataCache" -or [System.IO.File]::Exists((Join-Path $DirPath "Update.exe")))) {
+        [void](Inspect-DirFingerprints `
+            -DirPath $DirPath `
+            -MinCandidateBytes $MinCandidateBytes `
+            -DevMinAgeDays $DevMinAgeDays `
+            -ClaimedSet $ClaimedSet `
+            -OutList $Layer2List `
+            -KnownSizeBytes $totalSize `
+            -KnownFileCount $fileCount `
+            -KnownNewestUtc $newestTouch `
+            -SkipDumpEnum $true)
+    }
+
     # Tier 1 container metadata probe on large videos in this folder (after neighbor clues are known!)
-    $now = [DateTime]::UtcNow
     foreach ($vf in $largeVideosHere) {
         $vmeta = Get-VideoContainerMeta -FilePath $vf.FullName
         $vt = Get-EffectiveTouchUtc -Item $vf
@@ -1257,25 +1558,39 @@ function Invoke-ScourWalkDir {
             foreach ($kv in $topExts) { $parts += (".{0}({1})" -f $kv.Key, $kv.Value) }
             $extText = ($parts -join ", ")
         }
+        $topFilesSorted = @($topFilesList.ToArray() | Where-Object { $null -ne $_ } | Sort-Object -Property size_bytes -Descending | Select-Object -First 5)
+        $largestText = ""
+        if ($topFilesSorted.Count -gt 0) {
+            $lParts = @()
+            $lim = [Math]::Min(3, $topFilesSorted.Count)
+            for ($li = 0; $li -lt $lim; $li++) {
+                $lParts += ("{0} ({1})" -f $topFilesSorted[$li].name, $topFilesSorted[$li].size_human)
+            }
+            $largestText = " | largest: " + ($lParts -join ", ")
+        }
+
         $ageDays = if ($null -ne $newestTouch) { [int][Math]::Max(0, ($now - $newestTouch).TotalDays) } else { $null }
         $ageText = if ($null -ne $ageDays) { "untouched ${ageDays}d" } else { "age unknown" }
         $clueText = if ($neighborClues.Count -gt 0) { " | clues: " + (($neighborClues.ToArray() | Select-Object -First 6) -join ", ") } else { "" }
         $cloudTag = if ($isCloudSynced) { " [CLOUD_SYNCED]" } else { "" }
+        $vaultTag = if ($containsPreciousVault) { " [PROTECTED_VAULT_OR_VM]" } else { "" }
         $anonPath = Format-AnonymizedPath -PathStr $DirPath
 
-        $promptLine = "{0} -- {1} -- {2} files, {3} subdirs ({4}) -- {5}{6}{7}" -f $anonPath, (Format-Bytes -Bytes $totalSize), $fileCount, $subdirCount, $extText, $ageText, $clueText, $cloudTag
+        $promptLine = "{0} -- {1} -- {2} files, {3} subdirs ({4}) -- {5}{6}{7}{8}{9}" -f $anonPath, (Format-Bytes -Bytes $totalSize), $fileCount, $subdirCount, $extText, $ageText, $clueText, $largestText, $cloudTag, $vaultTag
 
         $FolderSummaries.Add([PSCustomObject]@{
-            anonymized_path = $anonPath
-            total_size_bytes = $totalSize
-            total_size_human = Format-Bytes -Bytes $totalSize
-            file_count      = $fileCount
-            subdir_count    = $subdirCount
-            depth           = $Depth
-            untouched_days  = $ageDays
-            is_cloud_synced = $isCloudSynced
-            neighbor_clues  = @($neighborClues.ToArray() | Select-Object -First 6)
-            ai_prompt_line  = $promptLine
+            anonymized_path         = $anonPath
+            total_size_bytes        = $totalSize
+            total_size_human        = Format-Bytes -Bytes $totalSize
+            file_count              = $fileCount
+            subdir_count            = $subdirCount
+            depth                   = $Depth
+            untouched_days          = $ageDays
+            is_cloud_synced         = $isCloudSynced
+            contains_precious_vault = $containsPreciousVault
+            neighbor_clues          = @($neighborClues.ToArray() | Select-Object -First 6)
+            top_files               = $topFilesSorted
+            ai_prompt_line          = $promptLine
         })
     }
 
@@ -1306,7 +1621,7 @@ function Invoke-OptionalGeminiTriage {
         default { "Clean old exported YouTube project videos, rough cuts, and raw clips untouched >30d. Never touch Family, Personal, Backup, Archive, Taxes, Photos, or active projects <30d." }
     }
 
-    $sysPrompt = 'You are Scour, a safety-first disk triage assistant. For each anonymized 1-line folder summary pick SKIP, GO_DEEPER, SUGGEST_CLEANUP (only if >=0.85 confidence and 100% clear match to Rulebook), or REVIEW_REQUIRED. When in any doubt pick SKIP or REVIEW_REQUIRED. Reply ONLY with valid JSON: {"decisions":[{"anonymized_path":"...","action":"SKIP|GO_DEEPER|SUGGEST_CLEANUP|REVIEW_REQUIRED","confidence":0.0,"reason":"short reason"}]}'
+    $sysPrompt = 'You are Scour, a safety-first disk triage assistant. For each anonymized 1-line folder summary pick SKIP, GO_DEEPER, SUGGEST_CLEANUP (only if >=0.85 confidence and 100% clear match to Rulebook), or REVIEW_REQUIRED. Any folder tagged [PROTECTED_VAULT_OR_VM] holds VM disks or encrypted vaults and MUST ALWAYS be SKIP. When in any doubt pick SKIP or REVIEW_REQUIRED. Reply ONLY with valid JSON: {"decisions":[{"anonymized_path":"...","action":"SKIP|GO_DEEPER|SUGGEST_CLEANUP|REVIEW_REQUIRED","confidence":0.0,"reason":"short reason"}]}'
 
     $batchSize = 25
     $calls = 0
@@ -1433,18 +1748,22 @@ $minCandidateBytes = [long]$MinCandidateMB * 1024 * 1024
 $cloudRoots        = Get-CloudSyncRoots
 
 # 1. Layer 1: Known Windows & App Caches
+$phaseSw = [System.Diagnostics.Stopwatch]::StartNew()
 $layer1 = @()
 if (-not $SkipSystemRules) {
     Write-Host "[1/5] Checking Layer 1 known Windows & app caches (fail-closed idle checks)..." -ForegroundColor Cyan
     $layer1 = Invoke-Layer1KnownRules -MinCandidateBytes $minCandidateBytes -RunningProcesses $runningProcs -Stats $stats
 }
+$layer1Ms = $phaseSw.ElapsedMilliseconds
 
-# 2. Trap-proof scan of target paths (handles drive roots like D:\ safely via safe children!)
-Write-Host "[2/5] Scanning target folders (skipping OneDrive placeholders, junctions, and protected trees)..." -ForegroundColor Cyan
+# 2. Single-pass trap-proof scan + inline Layer 2 fingerprinting
+$phaseSw.Restart()
+Write-Host "[2/5] Scanning target folders + inline Layer 2 fingerprints (skipping OneDrive placeholders, junctions, protected trees, and VM/vaults)..." -ForegroundColor Cyan
 $folderSummaries = New-Object 'System.Collections.Generic.List[object]'
 $videoProbes     = New-Object 'System.Collections.Generic.List[object]'
 $ambiguousVideos = New-Object 'System.Collections.Generic.List[object]'
-$visitedDirs     = New-Object 'System.Collections.Generic.List[string]'
+$layer2          = New-Object 'System.Collections.Generic.List[object]'
+$claimedSet      = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
 foreach ($root in $targetRoots) {
     if (-not [System.IO.Directory]::Exists($root)) {
@@ -1468,12 +1787,15 @@ foreach ($root in $targetRoots) {
                     -MaxDepthLimit $MaxDepth `
                     -MinFolderBytes $minFolderBytes `
                     -MinLargeFileBytes $minFolderBytes `
+                    -MinCandidateBytes $minCandidateBytes `
+                    -DevMinAgeDays $DevArtifactMinAgeDays `
                     -CloudRoots $cloudRoots `
                     -Stats $stats `
                     -FolderSummaries $folderSummaries `
                     -VideoProbes $videoProbes `
                     -AmbiguousVideos $ambiguousVideos `
-                    -VisitedDirsList $visitedDirs)
+                    -ClaimedSet $claimedSet `
+                    -Layer2List $layer2)
             }
         } catch { $stats.skipped_errors++ }
     } else {
@@ -1483,26 +1805,23 @@ foreach ($root in $targetRoots) {
             -MaxDepthLimit $MaxDepth `
             -MinFolderBytes $minFolderBytes `
             -MinLargeFileBytes $minFolderBytes `
+            -MinCandidateBytes $minCandidateBytes `
+            -DevMinAgeDays $DevArtifactMinAgeDays `
             -CloudRoots $cloudRoots `
             -Stats $stats `
             -FolderSummaries $folderSummaries `
             -VideoProbes $videoProbes `
             -AmbiguousVideos $ambiguousVideos `
-            -VisitedDirsList $visitedDirs)
+            -ClaimedSet $claimedSet `
+            -Layer2List $layer2)
     }
 }
+$scanAndLayer2Ms = $phaseSw.ElapsedMilliseconds
 
-# 3. Layer 2: Byte-Verified Structural Cache Fingerprints (user targets + bounded AppData scan)
-Write-Host "[3/5] Running Layer 2 byte-verified structural fingerprints (Chromium, MDMP, Squirrel, CACHEDIR.TAG, dev anchors)..." -ForegroundColor Cyan
-$layer2 = New-Object 'System.Collections.Generic.List[object]'
-$claimedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-
-foreach ($vd in $visitedDirs) {
-    Inspect-DirFingerprints -DirPath $vd -MinCandidateBytes $minCandidateBytes -DevMinAgeDays $DevArtifactMinAgeDays -ClaimedSet $claimedSet -OutList $layer2
-}
-
+# 3. Layer 2 bounded AppData scan (for unknown Electron/WebView2/Squirrel caches)
+$phaseSw.Restart()
 if (-not $SkipSystemRules) {
-    # Bounded depth-4 walk of AppData\Local and AppData\Roaming for unknown Electron/WebView2/Squirrel caches
+    Write-Host "[3/5] Checking AppData depth-4 for unknown Electron/WebView2/Squirrel caches..." -ForegroundColor Cyan
     $appQueue = New-Object 'System.Collections.Generic.Queue[object]'
     foreach ($ar in @($env:LOCALAPPDATA, $env:APPDATA)) {
         if (-not [string]::IsNullOrWhiteSpace($ar) -and [System.IO.Directory]::Exists($ar)) {
@@ -1516,10 +1835,11 @@ if (-not $SkipSystemRules) {
         $curDepth = [int]$item[1]
         $appDirsChecked++
 
+        $claimedHere = $false
         if ($curDepth -gt 0) {
-            Inspect-DirFingerprints -DirPath $curDir -MinCandidateBytes $minCandidateBytes -DevMinAgeDays $DevArtifactMinAgeDays -ClaimedSet $claimedSet -OutList $layer2
+            $claimedHere = Inspect-DirFingerprints -DirPath $curDir -MinCandidateBytes $minCandidateBytes -DevMinAgeDays $DevArtifactMinAgeDays -ClaimedSet $claimedSet -OutList $layer2
         }
-        if ($curDepth -lt 4) {
+        if ((-not $claimedHere) -and $curDepth -lt 4) {
             try {
                 $di = New-Object System.IO.DirectoryInfo($curDir)
                 foreach ($sub in $di.EnumerateDirectories()) {
@@ -1531,14 +1851,19 @@ if (-not $SkipSystemRules) {
             } catch {}
         }
     }
+} else {
+    Write-Host "[3/5] Skipping AppData depth-4 scan (-SkipSystemRules set)." -ForegroundColor Gray
 }
+$appdataLayer2Ms = $phaseSw.ElapsedMilliseconds
 
 # 4. Layer 4: Orphaned AppData Detection
+$phaseSw.Restart()
 $layer4 = @()
 if (-not $SkipSystemRules) {
     Write-Host "[4/5] Checking Layer 4 orphaned AppData folders against installed apps..." -ForegroundColor Cyan
     $layer4 = Invoke-Layer4OrphanAppData -MinSizeBytes $minFolderBytes -MinStaleDays $OrphanMinAgeDays
 }
+$layer4Ms = $phaseSw.ElapsedMilliseconds
 
 function Get-SafeCount {
     param($Collection)
@@ -1548,6 +1873,7 @@ function Get-SafeCount {
 }
 
 # 5. Optional Opt-In BYOK Gemini Flash Triage
+$phaseSw.Restart()
 $sortedSummaries = @($folderSummaries.ToArray() | Where-Object { $null -ne $_ } | Sort-Object -Property total_size_bytes -Descending | Select-Object -First 80)
 $aiDecisions = @()
 if ($RunAi) {
@@ -1561,6 +1887,7 @@ if ($RunAi) {
 } else {
     Write-Host "[5/5] Skipping cloud AI (offline local dry-run mode; pass -RunAi to test Gemini BYOK)." -ForegroundColor Gray
 }
+$aiMs = $phaseSw.ElapsedMilliseconds
 
 $stopwatch.Stop()
 
@@ -1594,6 +1921,14 @@ $report = [ordered]@{
     dry_run          = $true
     generated_at_utc = [DateTime]::UtcNow.ToString("o")
     duration_ms      = $stopwatch.ElapsedMilliseconds
+    timings_ms       = [ordered]@{
+        layer1_ms          = $layer1Ms
+        scan_and_layer2_ms = $scanAndLayer2Ms
+        appdata_layer2_ms  = $appdataLayer2Ms
+        layer4_ms          = $layer4Ms
+        ai_ms              = $aiMs
+        total_ms           = $stopwatch.ElapsedMilliseconds
+    }
     host_info        = [ordered]@{
         os_version           = [System.Environment]::OSVersion.VersionString
         ps_version           = $PSVersionTable.PSVersion.ToString()

@@ -78,6 +78,20 @@ impl QuarantineManager {
                 reason
             );
         }
+        if let Some(reason) = guard.check_appdata_guard(&candidate.path) {
+            bail!(
+                "Refused to quarantine sensitive AppData path {:?}: {:?}",
+                candidate.path,
+                reason
+            );
+        }
+        if let Some(reason) = guard.check_precious_vault(&candidate.path) {
+            bail!(
+                "Refused to quarantine VM disk or encrypted vault path {:?}: {:?}",
+                candidate.path,
+                reason
+            );
+        }
 
         let meta = fs::symlink_metadata(&candidate.path)
             .with_context(|| format!("Target no longer exists: {:?}", candidate.path))?;

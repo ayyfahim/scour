@@ -239,7 +239,9 @@ pub fn detect_orphan_appdata_folders(
             if !meta.is_dir() || meta.file_type().is_symlink() {
                 continue;
             }
-            if guard.check_protected(&path).is_some() || guard.check_appdata_guard(&path).is_some()
+            if guard.check_protected(&path).is_some()
+                || guard.check_appdata_guard(&path).is_some()
+                || guard.check_precious_vault(&path).is_some()
             {
                 continue;
             }

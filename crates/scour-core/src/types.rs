@@ -102,6 +102,10 @@ pub struct FolderSummary {
     pub last_touched: Option<DateTime<Utc>>,
     /// Whether any file inside is cloud-synced locally (OneDrive).
     pub is_cloud_synced: bool,
+    /// True if this folder directly contains a virtual machine disk (`.vhdx`/`.vmdk`) or
+    /// encrypted vault (`.hc`/`.kdbx`), preventing AI/Layer 2 cleanup suggestions.
+    #[serde(default)]
+    pub contains_precious_vault: bool,
     /// Immediate child directories (paths) for hierarchical GO_DEEPER traversal.
     pub child_dirs: Vec<PathBuf>,
 }
@@ -144,14 +148,41 @@ impl FolderSummary {
             )
         };
 
+        let largest = if self.top_files.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = self
+                .top_files
+                .iter()
+                .take(3)
+                .map(|f| {
+                    let mut tag = String::new();
+                    if let Some(ref enc) = f.video_encoder {
+                        tag.push_str(&format!(" enc={}", enc));
+                    }
+                    if let Some(ref cam) = f.video_camera_maker {
+                        tag.push_str(&format!(" cam={}", cam));
+                    }
+                    format!("{} ({}{})", f.name, format_bytes(f.size_bytes), tag)
+                })
+                .collect();
+            format!(" | largest: {}", items.join(", "))
+        };
+
         let cloud_tag = if self.is_cloud_synced {
             " [CLOUD_SYNCED]"
         } else {
             ""
         };
 
+        let vault_tag = if self.contains_precious_vault {
+            " [PROTECTED_VAULT_OR_VM]"
+        } else {
+            ""
+        };
+
         format!(
-            "{} — {} — {} files, {} subdirs ({}) — {}{}{}",
+            "{} — {} — {} files, {} subdirs ({}) — {}{}{}{}{}",
             self.anonymized_path,
             format_bytes(self.total_size_bytes),
             self.file_count,
@@ -159,7 +190,9 @@ impl FolderSummary {
             ext_summary,
             age,
             clues,
-            cloud_tag
+            largest,
+            cloud_tag,
+            vault_tag
         )
     }
 }

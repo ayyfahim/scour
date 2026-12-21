@@ -274,106 +274,226 @@ ApplicationWindow {
                         }
                     }
 
+                    // Search & Confidence Tier Filter Bar
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        TextField {
+                            id: filterInput
+                            Layout.fillWidth: true
+                            Layout.maximumWidth: 340
+                            text: scour.filterText
+                            placeholderText: "Filter by path, layer, or reason..."
+                            color: "#f8fafc"
+                            onTextChanged: scour.setFilterQuery(text)
+                            background: Rectangle {
+                                radius: 6
+                                color: "#161922"
+                                border.color: "#252b3b"
+                            }
+                        }
+
+                        Repeater {
+                            model: [
+                                { label: "All", code: "all" },
+                                { label: "Safe", code: "high_safe" },
+                                { label: "AI Match", code: "high_ai" },
+                                { label: "Rebuildable", code: "rebuildable" },
+                                { label: "Review", code: "review" }
+                            ]
+                            delegate: Button {
+                                required property var modelData
+                                Layout.preferredHeight: 30
+                                text: modelData.label
+                                onClicked: scour.setConfidenceFilterMode(modelData.code)
+                                background: Rectangle {
+                                    radius: 6
+                                    color: scour.confidenceFilter === modelData.code ? "#2563eb" : "#161922"
+                                    border.color: scour.confidenceFilter === modelData.code ? "#3b82f6" : "#252b3b"
+                                }
+                                contentItem: Text {
+                                    text: parent.text
+                                    color: scour.confidenceFilter === modelData.code ? "#ffffff" : "#94a3b8"
+                                    font.pixelSize: 11
+                                    font.bold: scour.confidenceFilter === modelData.code
+                                    leftPadding: 10
+                                    rightPadding: 10
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Text {
+                            visible: scour.candidateCount > 0
+                            text: scour.visibleCount === scour.candidateCount
+                                ? (scour.candidateCount + " item(s)")
+                                : ("Showing " + scour.visibleCount + " of " + scour.candidateCount)
+                            color: "#64748b"
+                            font.pixelSize: 12
+                        }
+                    }
+
                     // Virtualized Candidate ListView bound directly to Rust QAbstractListModel
-                    ListView {
-                        id: candidateList
+                    Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        clip: true
-                        spacing: 6
-                        model: scour
 
-                        delegate: Rectangle {
-                            required property int index
-                            required property string itemPath
-                            required property string sizeText
-                            required property string layerLabel
-                            required property string confidenceLabel
-                            required property string confidenceCode
-                            required property string reasonText
-                            required property bool isChecked
-                            required property bool cloudSynced
+                        ListView {
+                            id: candidateList
+                            anchors.fill: parent
+                            clip: true
+                            spacing: 6
+                            model: scour
 
-                            width: candidateList.width
-                            height: 76
-                            radius: 8
-                            color: isChecked ? "#172554" : "#161922"
-                            border.color: isChecked ? "#3b82f6" : "#252b3b"
+                            delegate: Rectangle {
+                                required property int index
+                                required property string itemPath
+                                required property string sizeText
+                                required property string layerLabel
+                                required property string confidenceLabel
+                                required property string confidenceCode
+                                required property string reasonText
+                                required property bool isChecked
+                                required property bool cloudSynced
+                                required property real sizeRatio
+                                required property string ageText
 
-                            RowLayout {
-                                anchors.fill: parent
-                                anchors.margins: 12
-                                spacing: 12
+                                width: candidateList.width
+                                height: 84
+                                radius: 8
+                                color: isChecked ? "#172554" : "#161922"
+                                border.color: isChecked ? "#3b82f6" : "#252b3b"
 
-                                CheckBox {
-                                    checked: isChecked
-                                    onToggled: scour.toggleChecked(index)
-                                }
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.margins: 12
+                                    spacing: 12
 
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 3
+                                    CheckBox {
+                                        checked: isChecked
+                                        onToggled: scour.toggleChecked(index)
+                                    }
 
-                                    RowLayout {
-                                        spacing: 8
-                                        Text {
-                                            text: itemPath
-                                            color: "#f8fafc"
-                                            font.pixelSize: 13
-                                            font.bold: true
-                                            elide: Text.ElideMiddle
-                                            Layout.fillWidth: true
-                                        }
-                                        Rectangle {
-                                            radius: 4
-                                            implicitHeight: 20
-                                            implicitWidth: badgeText.implicitWidth + 12
-                                            color: confidenceCode === "high_safe" ? "#064e3b"
-                                                 : confidenceCode === "high_ai" ? "#312e81"
-                                                 : confidenceCode === "rebuildable" ? "#78350f"
-                                                 : "#3f3f46"
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 4
+
+                                        RowLayout {
+                                            spacing: 8
                                             Text {
-                                                id: badgeText
-                                                anchors.centerIn: parent
-                                                text: confidenceLabel
+                                                text: itemPath
                                                 color: "#f8fafc"
-                                                font.pixelSize: 10
+                                                font.pixelSize: 13
                                                 font.bold: true
+                                                elide: Text.ElideMiddle
+                                                Layout.fillWidth: true
+                                            }
+                                            Rectangle {
+                                                radius: 4
+                                                implicitHeight: 20
+                                                implicitWidth: badgeText.implicitWidth + 12
+                                                color: confidenceCode === "high_safe" ? "#064e3b"
+                                                     : confidenceCode === "high_ai" ? "#312e81"
+                                                     : confidenceCode === "rebuildable" ? "#78350f"
+                                                     : "#3f3f46"
+                                                Text {
+                                                    id: badgeText
+                                                    anchors.centerIn: parent
+                                                    text: confidenceLabel
+                                                    color: "#f8fafc"
+                                                    font.pixelSize: 10
+                                                    font.bold: true
+                                                }
+                                            }
+                                            Rectangle {
+                                                visible: cloudSynced
+                                                radius: 4
+                                                implicitHeight: 20
+                                                implicitWidth: cloudLbl.implicitWidth + 10
+                                                color: "#7f1d1d"
+                                                Text {
+                                                    id: cloudLbl
+                                                    anchors.centerIn: parent
+                                                    text: "CLOUD SYNCED"
+                                                    color: "#fecaca"
+                                                    font.pixelSize: 10
+                                                    font.bold: true
+                                                }
                                             }
                                         }
+
+                                        Text {
+                                            text: "[" + layerLabel + " • " + ageText + "] " + reasonText
+                                            color: "#94a3b8"
+                                            font.pixelSize: 12
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                        }
+
+                                        // Proportional visual size bar relative to largest candidate
                                         Rectangle {
-                                            visible: cloudSynced
-                                            radius: 4
-                                            implicitHeight: 20
-                                            implicitWidth: cloudLbl.implicitWidth + 10
-                                            color: "#7f1d1d"
-                                            Text {
-                                                id: cloudLbl
-                                                anchors.centerIn: parent
-                                                text: "CLOUD SYNCED"
-                                                color: "#fecaca"
-                                                font.pixelSize: 10
-                                                font.bold: true
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 4
+                                            radius: 2
+                                            color: "#1e2433"
+
+                                            Rectangle {
+                                                width: Math.max(6, parent.width * Math.min(1.0, Math.max(0.02, sizeRatio)))
+                                                height: parent.height
+                                                radius: 2
+                                                color: confidenceCode === "high_safe" ? "#10b981"
+                                                     : confidenceCode === "high_ai" ? "#818cf8"
+                                                     : confidenceCode === "rebuildable" ? "#f59e0b"
+                                                     : "#64748b"
                                             }
                                         }
                                     }
 
                                     Text {
-                                        text: "[" + layerLabel + "] " + reasonText
-                                        color: "#94a3b8"
-                                        font.pixelSize: 12
-                                        elide: Text.ElideRight
-                                        Layout.fillWidth: true
+                                        text: sizeText
+                                        color: "#38bdf8"
+                                        font.pixelSize: 14
+                                        font.bold: true
+                                        Layout.preferredWidth: 88
+                                        horizontalAlignment: Text.AlignRight
                                     }
                                 }
+                            }
+                        }
 
-                                Text {
-                                    text: sizeText
-                                    color: "#38bdf8"
-                                    font.pixelSize: 14
-                                    font.bold: true
-                                    Layout.preferredWidth: 88
-                                    horizontalAlignment: Text.AlignRight
+                        // Empty state before first scan or when filters match 0 rows
+                        ColumnLayout {
+                            anchors.centerIn: parent
+                            spacing: 10
+                            visible: !scour.busy && scour.visibleCount === 0
+
+                            Text {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: scour.candidateCount === 0
+                                    ? "Dry-Run Ready — Zero Files Modified"
+                                    : "No candidates match your current filter"
+                                color: "#e2e8f0"
+                                font.pixelSize: 16
+                                font.bold: true
+                            }
+                            Text {
+                                Layout.alignment: Qt.AlignHCenter
+                                text: scour.candidateCount === 0
+                                    ? "Choose a drive or folder above and click Scan (Dry-Run) to preview caches, build artifacts, and AI suggestions."
+                                    : "Try clearing the search query or switching back to All categories."
+                                color: "#64748b"
+                                font.pixelSize: 12
+                            }
+                            Button {
+                                Layout.alignment: Qt.AlignHCenter
+                                visible: scour.candidateCount > 0
+                                text: "Reset Filters"
+                                onClicked: {
+                                    scour.setFilterQuery("")
+                                    scour.setConfidenceFilterMode("all")
                                 }
                             }
                         }
@@ -453,22 +573,38 @@ ApplicationWindow {
                         font.pixelSize: 12
                     }
 
-                    ScrollView {
-                        id: rulebookScroll
+                    Rectangle {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        TextArea {
-                            width: rulebookScroll.availableWidth
-                            text: scour.rulebookText
-                            onTextChanged: scour.rulebookText = text
-                            wrapMode: TextEdit.Wrap
-                            color: "#f8fafc"
-                            font.pixelSize: 13
-                            background: Rectangle {
-                                radius: 8
-                                color: "#161922"
-                                border.color: "#334155"
+                        radius: 8
+                        color: "#161922"
+                        border.color: "#334155"
+                        clip: true
+
+                        Flickable {
+                            id: rulebookFlick
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            clip: true
+                            boundsBehavior: Flickable.StopAtBounds
+
+                            TextArea.flickable: TextArea {
+                                text: scour.rulebookText
+                                onTextChanged: {
+                                    if (scour.rulebookText !== text) {
+                                        scour.rulebookText = text
+                                    }
+                                }
+                                wrapMode: TextEdit.Wrap
+                                color: "#f8fafc"
+                                selectionColor: "#2563eb"
+                                selectedTextColor: "#ffffff"
+                                font.pixelSize: 13
+                                padding: 8
+                                background: null
                             }
+
+                            ScrollBar.vertical: ScrollBar {}
                         }
                     }
                 }

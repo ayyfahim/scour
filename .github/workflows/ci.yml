@@ -30,18 +30,44 @@ jobs:
             exit 1
           }
           $outJson = Join-Path $env:RUNNER_TEMP "ci-scour-dryrun-report.json"
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/scour-dryrun.ps1 -Paths @((Get-Location).Path) -NoPrompt -OutputPath $outJson
+          $fixtureRoot = Join-Path $env:RUNNER_TEMP "scour-ci-fixture"
+          $vaultDir = Join-Path $fixtureRoot "WSL\Ubuntu-24.04"
+          $gameCacheDir = Join-Path $fixtureRoot "Games\LocalCacheWinGame"
+          $activeCacheDir = Join-Path $fixtureRoot "ActiveBuildCache"
+          New-Item -ItemType Directory -Force -Path $vaultDir, $gameCacheDir, $activeCacheDir | Out-Null
+          [System.IO.File]::WriteAllBytes((Join-Path $vaultDir "ext4.vhdx"), (New-Object byte[] 2097152))
+          [System.IO.File]::WriteAllText((Join-Path $vaultDir "CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55")
+          [System.IO.File]::WriteAllBytes((Join-Path $gameCacheDir "world.stream"), (New-Object byte[] 2097152))
+          [System.IO.File]::WriteAllText((Join-Path $activeCacheDir "CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55")
+          [System.IO.File]::WriteAllBytes((Join-Path $activeCacheDir "build.bin"), (New-Object byte[] 2097152))
+
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/scour-dryrun.ps1 -Paths @((Get-Location).Path, $fixtureRoot) -MinFolderMB 1 -MinCandidateMB 1 -SkipSystemRules -NoPrompt -OutputPath $outJson
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path -LiteralPath $outJson)) {
             Write-Error "scour-dryrun.ps1 did not create $outJson"
             exit 1
           }
           $parsed = Get-Content -LiteralPath $outJson -Raw | ConvertFrom-Json
-          if ($parsed.schema_version -ne "scour-dryrun/v1" -or $parsed.dry_run -ne $true) {
-            Write-Error "Invalid JSON report schema"
+          if ($parsed.schema_version -ne "scour-dryrun/v1" -or $parsed.dry_run -ne $true -or $null -eq $parsed.timings_ms) {
+            Write-Error "Invalid JSON report schema or missing timings_ms"
             exit 1
           }
-          Write-Host "PowerShell 5.1 end-to-end dry-run verified ($($parsed.scan_stats.files_scanned) files scanned)."
+          $l2 = @($parsed.layer2_structural_fingerprints)
+          if ($l2 | Where-Object { $_.anonymized_path -like "*Ubuntu-24.04*" -or $_.anonymized_path -like "*LocalCacheWinGame*" }) {
+            Write-Error "False positive: vault or game cache was flagged by Layer 2!"
+            exit 1
+          }
+          $activeHit = $l2 | Where-Object { $_.anonymized_path -like "*ActiveBuildCache*" } | Select-Object -First 1
+          if ($null -eq $activeHit -or $activeHit.confidence -ne "rebuildable_warning") {
+            Write-Error "Expected ActiveBuildCache CACHEDIR.TAG to be flagged as rebuildable_warning"
+            exit 1
+          }
+          $vaultSummary = @($parsed.top_folder_summaries) | Where-Object { $_.anonymized_path -like "*Ubuntu-24.04*" } | Select-Object -First 1
+          if ($null -eq $vaultSummary -or (-not $vaultSummary.contains_precious_vault) -or (-not $vaultSummary.ai_prompt_line.Contains("[PROTECTED_VAULT_OR_VM]"))) {
+            Write-Error "Expected Ubuntu-24.04 folder summary to be tagged [PROTECTED_VAULT_OR_VM]"
+            exit 1
+          }
+          Write-Host "PowerShell 5.1 E2E dry-run verified ($($parsed.scan_stats.files_scanned) files, $($parsed.timings_ms.scan_and_layer2_ms) ms scan)."
       - name: Build release CLI binary
         run: cargo build --release -p scour-cli
 

@@ -3,6 +3,7 @@
 //! Runs deterministic scans, BYOK hierarchical AI triage, Tier 2 visual video triage,
 //! and same-drive Quarantine operations off the UI thread via `cxx_qt::Threading`.
 
+use chrono::Utc;
 use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
@@ -26,6 +27,8 @@ const ROLE_CONFIDENCE_CODE: i32 = 261;
 const ROLE_REASON: i32 = 262;
 const ROLE_CHECKED: i32 = 263;
 const ROLE_CLOUD_SYNCED: i32 = 264;
+const ROLE_SIZE_RATIO: i32 = 265;
+const ROLE_AGE_TEXT: i32 = 266;
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -61,9 +64,12 @@ pub mod qobject {
         #[qproperty(bool, busy)]
         #[qproperty(bool, include_system_rules)]
         #[qproperty(i32, candidate_count)]
+        #[qproperty(i32, visible_count)]
         #[qproperty(i32, selected_count)]
         #[qproperty(i32, ambiguous_video_count)]
         #[qproperty(QString, video_cost_text)]
+        #[qproperty(QString, filter_text)]
+        #[qproperty(QString, confidence_filter)]
         #[qproperty(QString, ai_provider)]
         #[qproperty(QString, ai_model)]
         #[qproperty(QString, ai_base_url)]
@@ -106,6 +112,12 @@ pub mod qobject {
         fn clear_selection(self: Pin<&mut Self>);
 
         #[qinvokable]
+        fn set_filter_query(self: Pin<&mut Self>, query: &QString);
+
+        #[qinvokable]
+        fn set_confidence_filter_mode(self: Pin<&mut Self>, mode: &QString);
+
+        #[qinvokable]
         fn quarantine_selected(self: Pin<&mut Self>);
 
         #[qinvokable]
@@ -136,9 +148,12 @@ pub struct ScourControllerRust {
     busy: bool,
     include_system_rules: bool,
     candidate_count: i32,
+    visible_count: i32,
     selected_count: i32,
     ambiguous_video_count: i32,
     video_cost_text: QString,
+    filter_text: QString,
+    confidence_filter: QString,
     ai_provider: QString,
     ai_model: QString,
     ai_base_url: QString,
@@ -146,7 +161,9 @@ pub struct ScourControllerRust {
     max_api_calls: i32,
     max_usd_budget: f64,
 
-    rows: Vec<CandidateRow>,
+    all_rows: Vec<CandidateRow>,
+    visible_indices: Vec<usize>,
+    max_candidate_bytes: u64,
     last_report: Option<ScanReport>,
 }
 
@@ -170,28 +187,45 @@ impl Default for ScourControllerRust {
             busy: false,
             include_system_rules: true,
             candidate_count: 0,
+            visible_count: 0,
             selected_count: 0,
             ambiguous_video_count: 0,
             video_cost_text: QString::from("$0.0000"),
+            filter_text: QString::from(""),
+            confidence_filter: QString::from("all"),
             ai_provider: QString::from("gemini"),
             ai_model: QString::from("gemini-2.5-flash"),
             ai_base_url: QString::from(""),
             has_api_key: has_key,
             max_api_calls: 25,
             max_usd_budget: 0.25,
-            rows: Vec::new(),
+            all_rows: Vec::new(),
+            visible_indices: Vec::new(),
+            max_candidate_bytes: 1,
             last_report: None,
         }
     }
 }
 
+fn confidence_code_for(c: Confidence) -> &'static str {
+    match c {
+        Confidence::HighSafe => "high_safe",
+        Confidence::HighAi => "high_ai",
+        Confidence::ReviewRequired => "review",
+        Confidence::RebuildableWarning => "rebuildable",
+    }
+}
+
 impl qobject::ScourController {
     fn row_count(&self, _parent: &QModelIndex) -> i32 {
-        self.rows.len() as i32
+        self.visible_indices.len() as i32
     }
 
     fn data(&self, index: &QModelIndex, role: i32) -> QVariant {
-        let Some(entry) = self.rows.get(index.row() as usize) else {
+        let Some(&real_idx) = self.visible_indices.get(index.row() as usize) else {
+            return QVariant::default();
+        };
+        let Some(entry) = self.all_rows.get(real_idx) else {
             return QVariant::default();
         };
 
@@ -202,17 +236,24 @@ impl qobject::ScourController {
             ROLE_LAYER => QVariant::from(&QString::from(entry.item.layer.label())),
             ROLE_CONFIDENCE => QVariant::from(&QString::from(entry.item.confidence.label())),
             ROLE_CONFIDENCE_CODE => {
-                let code = match entry.item.confidence {
-                    Confidence::HighSafe => "high_safe",
-                    Confidence::HighAi => "high_ai",
-                    Confidence::ReviewRequired => "review",
-                    Confidence::RebuildableWarning => "rebuildable",
-                };
-                QVariant::from(&QString::from(code))
+                QVariant::from(&QString::from(confidence_code_for(entry.item.confidence)))
             }
             ROLE_REASON => QVariant::from(&QString::from(&entry.item.reason)),
             ROLE_CHECKED => QVariant::from(&entry.checked),
             ROLE_CLOUD_SYNCED => QVariant::from(&entry.item.is_cloud_synced),
+            ROLE_SIZE_RATIO => {
+                let ratio = (entry.item.size_bytes as f64)
+                    / (self.max_candidate_bytes.max(1) as f64);
+                QVariant::from(&ratio.clamp(0.0, 1.0))
+            }
+            ROLE_AGE_TEXT => {
+                let age = entry
+                    .item
+                    .last_touched
+                    .map(|dt| format!("{}d ago", (Utc::now() - dt).num_days().max(0)))
+                    .unwrap_or_else(|| "age unknown".to_string());
+                QVariant::from(&QString::from(&age))
+            }
             _ => QVariant::default(),
         }
     }
@@ -228,6 +269,8 @@ impl qobject::ScourController {
         roles.insert(ROLE_REASON, QByteArray::from("reasonText"));
         roles.insert(ROLE_CHECKED, QByteArray::from("isChecked"));
         roles.insert(ROLE_CLOUD_SYNCED, QByteArray::from("cloudSynced"));
+        roles.insert(ROLE_SIZE_RATIO, QByteArray::from("sizeRatio"));
+        roles.insert(ROLE_AGE_TEXT, QByteArray::from("ageText"));
         roles
     }
 
@@ -277,19 +320,17 @@ impl qobject::ScourController {
                             })
                             .collect();
 
-                        qobj.as_mut().begin_reset_model();
                         {
                             let mut rust = qobj.as_mut().rust_mut();
-                            rust.rows = rows;
+                            rust.all_rows = rows;
                             rust.last_report = Some(report);
                         }
-                        qobj.as_mut().end_reset_model();
 
+                        qobj.as_mut().rebuild_visible_model();
                         qobj.as_mut().set_ambiguous_video_count(video_count);
                         qobj.as_mut()
                             .set_video_cost_text(QString::from(&format!("${:.4}", est.estimated_usd)));
                         qobj.as_mut().set_status_text(QString::from(&status));
-                        qobj.as_mut().recompute_totals();
                     }
                     Err(err) => {
                         qobj.as_mut()
@@ -340,22 +381,20 @@ impl qobject::ScourController {
                             ai_res.stats.estimated_usd
                         );
 
-                        qobj.as_mut().begin_reset_model();
                         {
                             let mut rust = qobj.as_mut().rust_mut();
                             for item in ai_res.candidates {
-                                rust.rows.push(CandidateRow {
+                                rust.all_rows.push(CandidateRow {
                                     item,
                                     checked: false, // Never auto-select AI items!
                                 });
                             }
-                            rust.rows
+                            rust.all_rows
                                 .sort_by(|a, b| b.item.size_bytes.cmp(&a.item.size_bytes));
                         }
-                        qobj.as_mut().end_reset_model();
 
+                        qobj.as_mut().rebuild_visible_model();
                         qobj.as_mut().set_status_text(QString::from(&status));
-                        qobj.as_mut().recompute_totals();
                     }
                     Err(err) => {
                         qobj.as_mut()
@@ -408,25 +447,23 @@ impl qobject::ScourController {
                 match res {
                     Ok(cands) => {
                         let count = cands.len();
-                        qobj.as_mut().begin_reset_model();
                         {
                             let mut rust = qobj.as_mut().rust_mut();
                             for item in cands {
-                                rust.rows.push(CandidateRow {
+                                rust.all_rows.push(CandidateRow {
                                     item,
                                     checked: false,
                                 });
                             }
-                            rust.rows
+                            rust.all_rows
                                 .sort_by(|a, b| b.item.size_bytes.cmp(&a.item.size_bytes));
                         }
-                        qobj.as_mut().end_reset_model();
+                        qobj.as_mut().rebuild_visible_model();
                         qobj.as_mut().set_ambiguous_video_count(0);
                         qobj.as_mut().set_status_text(QString::from(&format!(
                             "Visual video triage finished: {} suggestion(s) added for review.",
                             count
                         )));
-                        qobj.as_mut().recompute_totals();
                     }
                     Err(err) => {
                         qobj.as_mut()
@@ -438,11 +475,14 @@ impl qobject::ScourController {
     }
 
     fn toggle_checked(mut self: Pin<&mut Self>, row: i32) {
-        if row < 0 || (row as usize) >= self.rows.len() {
+        if row < 0 {
             return;
         }
+        let Some(&real_idx) = self.visible_indices.get(row as usize) else {
+            return;
+        };
         self.as_mut().begin_reset_model();
-        if let Some(entry) = self.as_mut().rust_mut().rows.get_mut(row as usize) {
+        if let Some(entry) = self.as_mut().rust_mut().all_rows.get_mut(real_idx) {
             entry.checked = !entry.checked;
         }
         self.as_mut().end_reset_model();
@@ -451,7 +491,7 @@ impl qobject::ScourController {
 
     fn select_safe_only(mut self: Pin<&mut Self>) {
         self.as_mut().begin_reset_model();
-        for entry in &mut self.as_mut().rust_mut().rows {
+        for entry in &mut self.as_mut().rust_mut().all_rows {
             entry.checked = entry.item.confidence == Confidence::HighSafe;
         }
         self.as_mut().end_reset_model();
@@ -460,11 +500,27 @@ impl qobject::ScourController {
 
     fn clear_selection(mut self: Pin<&mut Self>) {
         self.as_mut().begin_reset_model();
-        for entry in &mut self.as_mut().rust_mut().rows {
+        for entry in &mut self.as_mut().rust_mut().all_rows {
             entry.checked = false;
         }
         self.as_mut().end_reset_model();
         self.as_mut().recompute_totals();
+    }
+
+    fn set_filter_query(mut self: Pin<&mut Self>, query: &QString) {
+        if self.filter_text() == query {
+            return;
+        }
+        self.as_mut().set_filter_text(query.clone());
+        self.as_mut().rebuild_visible_model();
+    }
+
+    fn set_confidence_filter_mode(mut self: Pin<&mut Self>, mode: &QString) {
+        if self.confidence_filter() == mode {
+            return;
+        }
+        self.as_mut().set_confidence_filter(mode.clone());
+        self.as_mut().rebuild_visible_model();
     }
 
     fn quarantine_selected(mut self: Pin<&mut Self>) {
@@ -472,7 +528,7 @@ impl qobject::ScourController {
             return;
         }
         let chosen: Vec<CleanupCandidate> = self
-            .rows
+            .all_rows
             .iter()
             .filter(|r| r.checked)
             .map(|r| r.item.clone())
@@ -512,12 +568,11 @@ impl qobject::ScourController {
 
             let _ = qt_thread.queue(move |mut qobj| {
                 qobj.as_mut().set_busy(false);
-                qobj.as_mut().begin_reset_model();
                 qobj.as_mut()
                     .rust_mut()
-                    .rows
+                    .all_rows
                     .retain(|r| !moved_ids.contains(&r.item.id));
-                qobj.as_mut().end_reset_model();
+                qobj.as_mut().rebuild_visible_model();
 
                 qobj.as_mut().set_status_text(QString::from(&format!(
                     "Quarantined {} item(s) ({}) safely — {} error(s). Restore anytime from the Quarantine tab.",
@@ -525,7 +580,6 @@ impl qobject::ScourController {
                     format_bytes(freed),
                     errors
                 )));
-                qobj.as_mut().recompute_totals();
                 qobj.as_mut().quarantine_updated();
             });
         });
@@ -603,18 +657,63 @@ impl qobject::ScourController {
         })
     }
 
+    fn rebuild_visible_model(mut self: Pin<&mut Self>) {
+        let query = self.filter_text().to_string().trim().to_lowercase();
+        let conf_mode = self.confidence_filter().to_string().to_lowercase();
+
+        self.as_mut().begin_reset_model();
+        {
+            let mut rust = self.as_mut().rust_mut();
+            rust.max_candidate_bytes = rust
+                .all_rows
+                .iter()
+                .map(|r| r.item.size_bytes)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+
+            let mut next_visible = Vec::with_capacity(rust.all_rows.len());
+            for (idx, row) in rust.all_rows.iter().enumerate() {
+                if conf_mode != "all" && !conf_mode.is_empty() {
+                    if confidence_code_for(row.item.confidence) != conf_mode {
+                        continue;
+                    }
+                }
+                if !query.is_empty() {
+                    let path_l = row.item.path.to_string_lossy().to_lowercase();
+                    let reason_l = row.item.reason.to_lowercase();
+                    let cat_l = row.item.category.to_lowercase();
+                    let layer_l = row.item.layer.label().to_lowercase();
+                    if !path_l.contains(&query)
+                        && !reason_l.contains(&query)
+                        && !cat_l.contains(&query)
+                        && !layer_l.contains(&query)
+                    {
+                        continue;
+                    }
+                }
+                next_visible.push(idx);
+            }
+            rust.visible_indices = next_visible;
+        }
+        self.as_mut().end_reset_model();
+        self.as_mut().recompute_totals();
+    }
+
     fn recompute_totals(mut self: Pin<&mut Self>) {
-        let total_bytes: u64 = self.rows.iter().map(|r| r.item.size_bytes).sum();
+        let total_bytes: u64 = self.all_rows.iter().map(|r| r.item.size_bytes).sum();
         let sel_bytes: u64 = self
-            .rows
+            .all_rows
             .iter()
             .filter(|r| r.checked)
             .map(|r| r.item.size_bytes)
             .sum();
-        let total_count = self.rows.len() as i32;
-        let sel_count = self.rows.iter().filter(|r| r.checked).count() as i32;
+        let total_count = self.all_rows.len() as i32;
+        let vis_count = self.visible_indices.len() as i32;
+        let sel_count = self.all_rows.iter().filter(|r| r.checked).count() as i32;
 
         self.as_mut().set_candidate_count(total_count);
+        self.as_mut().set_visible_count(vis_count);
         self.as_mut().set_selected_count(sel_count);
         self.as_mut()
             .set_total_found_text(QString::from(&format_bytes(total_bytes)));

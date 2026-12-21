@@ -7,6 +7,7 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::path::{Component, Path, PathBuf};
+use walkdir::WalkDir;
 
 /// Embedded default protected paths and AppData never-touch configuration.
 pub const DEFAULT_PROTECTED_TOML: &str = include_str!("../../../rules/protected_paths.toml");
@@ -17,6 +18,8 @@ struct ProtectedConfigFile {
     unix_protected_trees: PathList,
     appdata_never_touch_names: NameList,
     appdata_never_touch_extensions: ExtList,
+    #[serde(default)]
+    precious_vault_extensions: ExtList,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -29,7 +32,7 @@ struct NameList {
     names: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct ExtList {
     extensions: Vec<String>,
 }
@@ -50,6 +53,7 @@ pub enum ProtectionReason {
     AppDataNeverTouchName(String),
     AppDataNeverTouchExtension(String),
     ContainsExecutableInstall,
+    PreciousVaultOrVm(String),
     QuarantineDirectory,
 }
 
@@ -60,6 +64,7 @@ pub struct SafetyGuard {
     unix_trees: Vec<String>,
     appdata_blocked_names: HashSet<String>,
     appdata_blocked_exts: HashSet<String>,
+    precious_vault_exts: HashSet<String>,
     user_exclusions: Vec<PathBuf>,
     home_dir: Option<PathBuf>,
     username: Option<String>,
@@ -100,6 +105,12 @@ impl SafetyGuard {
                 .extensions
                 .into_iter()
                 .map(|s| s.to_lowercase())
+                .collect(),
+            precious_vault_exts: cfg
+                .precious_vault_extensions
+                .extensions
+                .into_iter()
+                .map(|s| s.trim_start_matches('.').to_lowercase())
                 .collect(),
             user_exclusions,
             home_dir,
@@ -292,6 +303,52 @@ impl SafetyGuard {
                         }
                         if self.appdata_blocked_exts.contains(&ext_l) {
                             return Some(ProtectionReason::AppDataNeverTouchExtension(ext_l));
+                        }
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Returns true if a file extension belongs to a VM disk or encrypted vault container
+    /// (e.g. `.vhdx`, `.vhd`, `.vmdk`, `.vdi`, `.qcow2`, `.hc`, `.tc`, `.kdbx`).
+    pub fn is_precious_vault_ext(&self, ext: &str) -> bool {
+        let normalized = ext.trim_start_matches('.').to_lowercase();
+        !normalized.is_empty() && self.precious_vault_exts.contains(&normalized)
+    }
+
+    /// Checks whether a file or directory directly holds (within depth 2, bounded) a virtual machine
+    /// disk image or encrypted vault container that MUST NEVER be flagged or quarantined.
+    pub fn check_precious_vault(&self, path: &Path) -> Option<ProtectionReason> {
+        if self.precious_vault_exts.is_empty() {
+            return None;
+        }
+
+        // Direct file check (works even for non-existent / synthetic paths in tests).
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let ext_l = ext.to_lowercase();
+            if self.precious_vault_exts.contains(&ext_l) {
+                return Some(ProtectionReason::PreciousVaultOrVm(ext_l));
+            }
+        }
+
+        // Bounded depth-2 directory inspection so neither `D:\WSL\Ubuntu-24.04` nor `D:\WSL`
+        // nor `D:\VeraCrypt-GCP` can ever be proposed or quarantined as a whole folder.
+        if path.is_dir() {
+            for entry in WalkDir::new(path)
+                .max_depth(2)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+                .take(512)
+            {
+                if entry.file_type().is_file() {
+                    if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
+                        let ext_l = ext.to_lowercase();
+                        if self.precious_vault_exts.contains(&ext_l) {
+                            return Some(ProtectionReason::PreciousVaultOrVm(ext_l));
                         }
                     }
                 }

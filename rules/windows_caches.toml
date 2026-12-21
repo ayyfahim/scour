@@ -27,28 +27,57 @@ risk = "safe"
 description = "Application crash minidumps and Windows Error Reporting archives."
 
 [[rule]]
-id = "chromium-browsers-cache"
-name = "Chromium Browser Caches (Chrome, Edge, Brave, Vivaldi)"
+id = "chromium-browsers-http-cache"
+name = "Chromium Browser HTTP Cache (Chrome, Edge, Brave, Vivaldi)"
 category = "browsers"
 paths = [
     "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Cache\\Cache_Data",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Cache\\Cache_Data",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Cache\\Cache_Data",
+    "%LOCALAPPDATA%\\Vivaldi\\User Data\\*\\Cache\\Cache_Data",
+]
+processes = ["chrome", "msedge", "brave", "vivaldi"]
+lockfile_relative = "..\\..\\..\\lockfile"
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Rebuildable HTTP disk caches. Cookies, passwords, history, and profiles are never touched."
+
+[[rule]]
+id = "chromium-browsers-cache"
+name = "Chromium Browser Code & GPU Cache (Chrome, Edge, Brave, Vivaldi)"
+category = "browsers"
+paths = [
     "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Code Cache",
     "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\GPUCache",
-    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\ShaderCache",
-    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\GrShaderCache",
-    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Cache\\Cache_Data",
     "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Code Cache",
     "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\GPUCache",
-    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Cache\\Cache_Data",
     "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\Code Cache",
-    "%LOCALAPPDATA%\\Vivaldi\\User Data\\*\\Cache\\Cache_Data",
+    "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*\\GPUCache",
 ]
 processes = ["chrome", "msedge", "brave", "vivaldi"]
 lockfile_relative = "..\\..\\lockfile"
 min_age_days = 0
 default_selected = true
 risk = "safe"
-description = "Rebuildable HTTP, JS bytecode, and GPU caches. Cookies, passwords, history, and profiles are never touched."
+description = "Rebuildable JS bytecode and GPU caches. Cookies, passwords, history, and profiles are never touched."
+
+[[rule]]
+id = "chromium-browsers-shader-cache"
+name = "Chromium Browser Shader Cache (Chrome, Edge)"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\ShaderCache",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\GrShaderCache",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\ShaderCache",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\GrShaderCache",
+]
+processes = ["chrome", "msedge"]
+lockfile_relative = "..\\lockfile"
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Rebuildable Chromium root shader caches."
 
 [[rule]]
 id = "firefox-cache"

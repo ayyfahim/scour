@@ -269,6 +269,7 @@ For EACH folder, choose exactly ONE action:
 
 GOLDEN SAFETY RULES:
 - When in ANY doubt, choose "SKIP" or "REVIEW_REQUIRED" — NEVER "SUGGEST_CLEANUP".
+- Any folder tagged [PROTECTED_VAULT_OR_VM] holds virtual machine disks (.vhdx/.vmdk) or encrypted vaults (.hc/.kdbx) and MUST ALWAYS be "SKIP".
 - Never suggest cleaning folders with "Family", "Personal", "Backup", "Tax", "Medical", "Secrets", or "Archive" unless the Rulebook explicitly targets them.
 - Respond ONLY with valid JSON:
 {"decisions":[{"anonymized_path":"...","action":"SKIP|GO_DEEPER|SUGGEST_CLEANUP|REVIEW_REQUIRED","confidence":0.0,"reason":"short plain explanation"}]}"#;
@@ -377,10 +378,12 @@ pub fn run_hierarchical_triage(
                     }
                 }
                 FolderAction::SuggestCleanup | FolderAction::ReviewRequired => {
-                    // ZERO-TRUST POST-FILTER: even if the AI suggests a protected or sensitive
-                    // AppData path, reject it unconditionally.
+                    // ZERO-TRUST POST-FILTER: even if the AI suggests a protected, sensitive
+                    // AppData, or VM/encrypted-vault path, reject it unconditionally.
                     if guard.check_protected(real_path).is_some()
                         || guard.check_appdata_guard(real_path).is_some()
+                        || summary.contains_precious_vault
+                        || guard.check_precious_vault(real_path).is_some()
                     {
                         stats.suggestions_blocked_by_safety += 1;
                         continue;
@@ -430,7 +433,10 @@ pub fn run_visual_video_triage(
     let now = Utc::now();
 
     for clue in videos {
-        if guard.check_protected(&clue.path).is_some() || guard.is_user_excluded(&clue.path) {
+        if guard.check_protected(&clue.path).is_some()
+            || guard.is_user_excluded(&clue.path)
+            || guard.check_precious_vault(&clue.path).is_some()
+        {
             continue;
         }
 
@@ -620,6 +626,7 @@ mod tests {
             top_files: Vec::new(),
             last_touched: Some(Utc::now()),
             is_cloud_synced: false,
+            contains_precious_vault: false,
             child_dirs: children.into_iter().map(PathBuf::from).collect(),
         }
     }

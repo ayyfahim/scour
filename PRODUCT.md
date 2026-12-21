@@ -134,16 +134,23 @@ scour/
 
 ## 5. Current Status & Active Work
 
-### Completed (v0.1 Foundation)
-* Full Rust workspace (`scour-core`, `scour-cli`, `scour-ui` with Qt 6 + KDAB `cxx-qt 0.10`).
-* All 4 deterministic safety/cache layers, OneDrive & reparse-point defenses, same-drive Quarantine + restore, Tier 1 pure-Rust MP4/MOV metadata parser, Tier 2 contact-sheet pipeline, and hierarchical BYOK AI engine.
-* 20/20 unit + adversarial safety evaluation tests passing, plus verified Qt 6 QML compilation and headless startup smoke test.
-* Standalone PowerShell 5.1 dry-run script (`scripts/scour-dryrun.ps1`) containing the full read-only core logic so real-world Windows testing requires **zero compiling or installing**.
+### Completed (v0.2 Hardening & Field Validation)
+* **Full Rust + Qt 6 / QML Workspace:** `scour-core`, `scour-cli`, and `scour-ui` (Qt 6 + KDAB `cxx-qt 0.10`) compiling cleanly across Ubuntu, Windows MSVC, and macOS with zero QML runtime warnings.
+* **Real-Windows 11 Field Validation (`C:\` + Full 465.8 GB / 356,352-file `D:\` Dry-Runs):**
+  * Safely scanned 54,209 directories and 356,352 files with **0 errors**, skipping protected trees and 72 junctions/symlinks without hydrating OneDrive placeholders.
+  * Accurately discovered `981.86 MB` Layer 1 browser/Outlook caches, auto-discovered unknown Electron caches (Claude Desktop, Gemini Desktop) plus `12.00 GB` of Layer 2 dev/portable-browser caches & verified `MDMP` dumps, and had **zero false positives** on a `115.40 GB` game directory named `LocalCacheWinGame`.
+* **Field-Driven v0.2 Safety & Accuracy Upgrades (Synced 1:1 across `scour-core` & `scripts/scour-dryrun.ps1`):**
+  * Hard-blocked secondary-drive Windows Store/Game Pass trees (`\WpSystem`, `\WindowsApps`, `\WUDownloadCache`).
+  * Added **Precious VM & Encrypted Vault Protection** (`.vhdx`, `.vhd`, `.vmdk`, `.vdi`, `.qcow2`, `.hc`, `.tc`, `.kdbx`) across Layer 1, Layer 2, Layer 4, AI zero-trust post-filtering (`[PROTECTED_VAULT_OR_VM]`), and the Quarantine sink.
+  * Age-gated active `CACHEDIR.TAG` build directories (such as active Rust `target/` folders) to `RebuildableWarning` instead of `HighSafe`.
+  * Split Chromium `Cache\Cache_Data` (`..\..\..\lockfile`), `Code Cache`/`GPUCache` (`..\..\lockfile`), and root `ShaderCache`/`GrShaderCache` (`..\lockfile`) lockfile checks.
+  * Eliminated false-positive `thumb` neighbor matches (e.g. `thumbs-up.mp4`) and 3-byte `dji` binary `moov` camera matches; enriched AI folder prompt lines with the largest direct filenames and Windows `winget` `ffmpeg` discovery.
+  * Rebuilt `scripts/scour-dryrun.ps1` (`v0.2.0`) with single-pass inline Layer 2 fingerprinting, `.git`/cache pruning, `top_files`, and per-phase `timings_ms`.
+* **Expanded Automated Eval & Polished QML UI:**
+  * **28/28** unit + real-world safety evaluation tests passing in `scour-core` (`safety_eval.rs`).
+  * Reactive search & confidence-tier filtering, proportional size bars, last-touched age labels, and zero-warning QML layout in `scour-ui`.
 
-### What We Are Working On Right Now
-1. **Real-Windows Field Validation via `scripts/scour-dryrun.ps1`:** Running dry-run scans on real Windows 10/11 drives and analyzing the anonymized `scour-dryrun-report.json` outputs to tune thresholds, catch real-world `%AppData%` / OneDrive / video edge cases, and validate Layer 1/2/4 accuracy before writing a single file mutation on user PCs.
-2. **Windows Native CI Verification:** Running `.github/workflows/ci.yml` on `windows-latest` (MSVC + Qt 6) to verify all `#[cfg(windows)]` Win32 code paths natively.
-3. **Upcoming v0.2 Milestones:**
-   * Native Windows Media Foundation (`IMFSourceReader`) frame extraction fallback (0 MB dependency for Tier 2 contact sheets).
-   * Visual disk-usage treemap component in QML.
-   * Expanded safety eval benchmark (150+ real-world anonymized snapshots) and SignPath open-source Windows code signing.
+### Upcoming Milestones
+1. **Next Windows Dry-Run Benchmark:** Re-run `scripts/scour-dryrun.ps1` `v0.2.0` on real Windows drives to benchmark the single-pass speedup (`timings_ms`) and inspect `top_files` + `[PROTECTED_VAULT_OR_VM]` output.
+2. **Native Windows Media Foundation (`IMFSourceReader`):** Zero-dependency frame extraction fallback for Tier 2 video contact sheets when `ffmpeg` is absent.
+3. **Visual Disk-Usage Treemap & Distribution:** Interactive QML treemap view, expanded 150+ snapshot safety eval benchmark, and SignPath open-source Windows code signing.

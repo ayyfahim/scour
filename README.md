@@ -16,7 +16,7 @@ It combines deterministic OS/app cache rules and byte-verified structural cache 
      * Authentic Windows Crash Dumps (`MDMP` + `0xA793` / `PAGEDU64`, never touching Oracle `.dmp` exports)
      * Squirrel.Windows / Velopack superseded `.nupkg` files (preserving the latest full package in `RELEASES`)
      * Anchored, age-gated, Git-safe dev & game-engine build artifacts (`node_modules`, Cargo `target`, Python `.venv`, Unity `Library`, Unreal `Intermediate`/`DerivedDataCache`)
-   * **Layer 3 (`safety.rs`):** Fail-closed Win32 & Unix guardrails — blocks system roots, `\GLOBALROOT`, Alternate Data Streams, Win32 trailing-dot path spoofing, Docker Desktop state, and sensitive `%AppData%` profiles/databases/keys/installs.
+   * **Layer 3 (`safety.rs`):** Fail-closed Win32 & Unix guardrails — blocks system roots, secondary-drive Store trees (`\WpSystem`, `\WindowsApps`), `\GLOBALROOT`, Alternate Data Streams, Win32 trailing-dot path spoofing, Docker Desktop state, VM disks/encrypted vaults (`.vhdx`, `.vmdk`, `.hc`, `.kdbx`), and sensitive `%AppData%` profiles/databases/keys/installs.
    * **Layer 4 (`orphans.rs`):** Cross-references stale `%AppData%` folders against Windows Registry `Uninstall` keys + `Program Files` to surface uninstalled app leftovers for manual review.
 
 2. **Trap-Proof Windows Traversal (`scanner.rs`):**
