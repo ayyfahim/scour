@@ -6,3 +6,5 @@ Thumbs.db
 .env
 *.local.toml
 _ScourQuarantine/
+.qmlls.ini
+scour-dryrun-report.json

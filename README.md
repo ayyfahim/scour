@@ -35,10 +35,34 @@ It combines deterministic OS/app cache rules and byte-verified structural cache 
 
 ---
 
+## Quick Test on Windows (Zero Install, Zero Compile, 100% Read-Only)
+
+You do **not** need Rust, Qt, or any installer to test Scour's core logic on your Windows PC. Run our standalone PowerShell 5.1 dry-run script—it never deletes or moves anything and writes a single anonymized `scour-dryrun-report.json`:
+
+```powershell
+# Download and run the read-only dry-run script in PowerShell:
+irm https://raw.githubusercontent.com/ayyfahim/scour/main/scripts/scour-dryrun.ps1 -OutFile scour-dryrun.ps1
+.\scour-dryrun.ps1
+```
+
+Or download both [`scripts/scour-dryrun.ps1`](scripts/scour-dryrun.ps1) and [`scripts/run-scour-dryrun.cmd`](scripts/run-scour-dryrun.cmd) into the same folder and double-click `run-scour-dryrun.cmd`.
+
+---
+
+## Documentation
+
+* **[`PRODUCT.md`](PRODUCT.md)** — Full architecture, why we chose Rust + Qt 6/QML (`cxx-qt`), directory map, and active roadmap.
+* **[`AGENTS.md`](AGENTS.md)** — Plain-English project rules, locked-in decisions, and workflow guidelines for AI agents and contributors.
+
+---
+
 ## Workspace Layout
 
 ```text
 scour/
+├── AGENTS.md               # Plain-English rules & locked-in decisions for AI agents
+├── PRODUCT.md              # Product architecture, stack rationale, directory map & roadmap
+├── scripts/                # Standalone Windows PowerShell 5.1 dry-run script + CMD launcher
 ├── rules/                  # Community TOML cache rules, protected paths & Rulebook presets
 ├── crates/
 │   ├── scour-core/         # 100% UI-agnostic Rust engine (scanner, safety, fingerprints, quarantine, video, AI)
@@ -49,7 +73,7 @@ scour/
 
 ---
 
-## Building
+## Building From Source
 
 ### Prerequisites
 * Rust 1.85+ (`rustup`)
