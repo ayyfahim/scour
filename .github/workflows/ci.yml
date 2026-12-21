@@ -30,7 +30,7 @@ jobs:
             exit 1
           }
           $outJson = Join-Path $env:RUNNER_TEMP "ci-scour-dryrun-report.json"
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/scour-dryrun.ps1 -Paths @((Get-Location).Path) -SkipSystemRules -NoPrompt -OutputPath $outJson
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/scour-dryrun.ps1 -Paths @((Get-Location).Path) -NoPrompt -OutputPath $outJson
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path -LiteralPath $outJson)) {
             Write-Error "scour-dryrun.ps1 did not create $outJson"
