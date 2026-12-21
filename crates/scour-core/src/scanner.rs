@@ -651,6 +651,7 @@ mod tests {
         let out = scan_roots(&cfg, &guard);
 
         assert_eq!(out.stats.deduplicated_hardlinks, 1);
+        #[cfg(unix)]
         assert!(out.stats.skipped_reparse_or_symlink >= 1);
         let summary = out.folders.get(&data_dir).expect("folder summary created");
         // Hardlink must NOT be double-counted!

@@ -36,7 +36,7 @@ param(
 )
 
 Set-StrictMode -Version 2.0
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Continue"
 
 # ==============================================================================
 # Constants (Synced 1:1 with crates/scour-core)
@@ -201,13 +201,17 @@ function Get-CloudSyncRoots {
             }
         }
     }
-    return $roots
+    return ,$roots.ToArray()
 }
 
 function Test-UnderCloudRoot {
-    param([string]$FullPath, [System.Collections.Generic.List[string]]$CloudRoots)
+    param(
+        [string]$FullPath,
+        [AllowNull()][AllowEmptyCollection()][string[]]$CloudRoots
+    )
+    if ($null -eq $CloudRoots) { return $false }
     foreach ($r in $CloudRoots) {
-        if ($FullPath.StartsWith($r, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not [string]::IsNullOrEmpty($r) -and $FullPath.StartsWith($r, [System.StringComparison]::OrdinalIgnoreCase)) {
             return $true
         }
     }
@@ -799,7 +803,7 @@ function Invoke-Layer1KnownRules {
         }
     }
 
-    return $results
+    return ,$results.ToArray()
 }
 
 # ==============================================================================
@@ -856,7 +860,7 @@ function Invoke-Layer4OrphanAppData {
     param([long]$MinSizeBytes, [int]$MinStaleDays)
     $results = New-Object 'System.Collections.Generic.List[object]'
     $inv = Get-InstalledAppTokens
-    if (-not $inv.Complete) { return $results } # Fail closed
+    if (-not $inv.Complete) { return ,$results.ToArray() } # Fail closed
 
     $now = [DateTime]::UtcNow
     foreach ($root in @($env:LOCALAPPDATA, $env:APPDATA)) {
@@ -901,7 +905,7 @@ function Invoke-Layer4OrphanAppData {
         } catch {}
     }
 
-    return $results
+    return ,$results.ToArray()
 }
 
 # ==============================================================================
@@ -1092,7 +1096,7 @@ function Invoke-ScourWalkDir {
         [int]$MaxDepthLimit,
         [long]$MinFolderBytes,
         [long]$MinLargeFileBytes,
-        [System.Collections.Generic.List[string]]$CloudRoots,
+        [AllowNull()][AllowEmptyCollection()][string[]]$CloudRoots,
         [hashtable]$Stats,
         [System.Collections.Generic.List[object]]$FolderSummaries,
         [System.Collections.Generic.List[object]]$VideoProbes,
@@ -1294,7 +1298,7 @@ function Invoke-OptionalGeminiTriage {
         [int]$MaxCalls
     )
     $out = New-Object 'System.Collections.Generic.List[object]'
-    if ([string]::IsNullOrWhiteSpace($Key) -or $Summaries.Count -eq 0) { return $out }
+    if ([string]::IsNullOrWhiteSpace($Key) -or $Summaries.Count -eq 0) { return ,$out.ToArray() }
 
     $rulebookText = switch ($RulebookPreset.ToLowerInvariant()) {
         "software-developer" { "Clean rebuildable dev build dirs (node_modules, target, .venv, dist) untouched >14d and old installers in Downloads >30d. Never touch source code, .git, secrets, keys, or Backups." }
@@ -1335,7 +1339,7 @@ function Invoke-OptionalGeminiTriage {
         }
     }
 
-    return $out
+    return ,$out.ToArray()
 }
 
 # ==============================================================================
@@ -1537,8 +1541,8 @@ if (-not $SkipSystemRules) {
 }
 
 # 5. Optional Opt-In BYOK Gemini Flash Triage
-$sortedSummaries = @($folderSummaries | Sort-Object -Property total_size_bytes -Descending | Select-Object -First 80)
-$aiDecisions = New-Object 'System.Collections.Generic.List[object]'
+$sortedSummaries = @($folderSummaries | Where-Object { $null -ne $_ } | Sort-Object -Property total_size_bytes -Descending | Select-Object -First 80)
+$aiDecisions = @()
 if ($RunAi) {
     $resolvedKey = if (-not [string]::IsNullOrWhiteSpace($ApiKey)) { $ApiKey } elseif (-not [string]::IsNullOrWhiteSpace($env:GEMINI_API_KEY)) { $env:GEMINI_API_KEY } else { $env:SCOUR_API_KEY }
     if ([string]::IsNullOrWhiteSpace($resolvedKey)) {
@@ -1554,17 +1558,17 @@ if ($RunAi) {
 $stopwatch.Stop()
 
 # Tier 3 visual video cost estimate
-$ambigCount = $ambiguousVideos.Count
+$ambigCount = @($ambiguousVideos).Count
 $estVisualUsd = [Math]::Round((($ambigCount * 360.0 / 1000000.0) * 0.15) + (($ambigCount * 60.0 / 1000000.0) * 0.60), 6)
 
-# Build anonymized JSON report
-$layer1Sorted = @($layer1 | Sort-Object -Property size_bytes -Descending)
-$layer2Sorted = @($layer2 | Sort-Object -Property size_bytes -Descending)
-$layer4Sorted = @($layer4 | Sort-Object -Property size_bytes -Descending)
+# Build anonymized JSON report (defensively strip any nulls under StrictMode)
+$layer1Sorted = @($layer1 | Where-Object { $null -ne $_ } | Sort-Object -Property size_bytes -Descending)
+$layer2Sorted = @($layer2 | Where-Object { $null -ne $_ } | Sort-Object -Property size_bytes -Descending)
+$layer4Sorted = @($layer4 | Where-Object { $null -ne $_ } | Sort-Object -Property size_bytes -Descending)
 
-$layer1Bytes = [long]0; foreach ($x in $layer1Sorted) { $layer1Bytes += $x.size_bytes }
-$layer2Bytes = [long]0; foreach ($x in $layer2Sorted) { $layer2Bytes += $x.size_bytes }
-$layer4Bytes = [long]0; foreach ($x in $layer4Sorted) { $layer4Bytes += $x.size_bytes }
+$layer1Bytes = [long]0; foreach ($x in $layer1Sorted) { $layer1Bytes += [long]$x.size_bytes }
+$layer2Bytes = [long]0; foreach ($x in $layer2Sorted) { $layer2Bytes += [long]$x.size_bytes }
+$layer4Bytes = [long]0; foreach ($x in $layer4Sorted) { $layer4Bytes += [long]$x.size_bytes }
 
 $report = [ordered]@{
     schema_version   = "scour-dryrun/v1"
@@ -1573,12 +1577,12 @@ $report = [ordered]@{
     generated_at_utc = [DateTime]::UtcNow.ToString("o")
     duration_ms      = $stopwatch.ElapsedMilliseconds
     host_info        = [ordered]@{
-        os_version     = [System.Environment]::OSVersion.VersionString
-        ps_version     = $PSVersionTable.PSVersion.ToString()
-        is_64bit       = [System.Environment]::Is64BitOperatingSystem
-        scanned_roots  = @($targetRoots | ForEach-Object { Format-AnonymizedPath -PathStr $_ })
-        fixed_drives   = $drivesInfo
-        cloud_roots_detected = $cloudRoots.Count
+        os_version           = [System.Environment]::OSVersion.VersionString
+        ps_version           = $PSVersionTable.PSVersion.ToString()
+        is_64bit             = [System.Environment]::Is64BitOperatingSystem
+        scanned_roots        = @($targetRoots | ForEach-Object { Format-AnonymizedPath -PathStr $_ })
+        fixed_drives         = @($drivesInfo)
+        cloud_roots_detected = @($cloudRoots).Count
     }
     scan_stats       = [ordered]@{
         dirs_scanned               = $stats.dirs_scanned
@@ -1592,9 +1596,9 @@ $report = [ordered]@{
         skipped_errors             = $stats.skipped_errors
     }
     totals           = [ordered]@{
-        layer1_known_rules_count = $layer1Sorted.Count
-        layer1_known_rules_bytes = $layer1Bytes
-        layer1_known_rules_human = Format-Bytes -Bytes $layer1Bytes
+        layer1_known_rules_count  = $layer1Sorted.Count
+        layer1_known_rules_bytes  = $layer1Bytes
+        layer1_known_rules_human  = Format-Bytes -Bytes $layer1Bytes
         layer2_fingerprints_count = $layer2Sorted.Count
         layer2_fingerprints_bytes = $layer2Bytes
         layer2_fingerprints_human = Format-Bytes -Bytes $layer2Bytes
@@ -1602,17 +1606,17 @@ $report = [ordered]@{
         layer4_orphans_bytes      = $layer4Bytes
         layer4_orphans_human      = Format-Bytes -Bytes $layer4Bytes
         large_folders_summarized  = $sortedSummaries.Count
-        videos_probed_tier1       = $videoProbes.Count
+        videos_probed_tier1       = @($videoProbes).Count
         ambiguous_videos_tier3    = $ambigCount
         tier3_visual_est_usd      = $estVisualUsd
     }
-    layer1_known_rules           = $layer1Sorted
+    layer1_known_rules             = $layer1Sorted
     layer2_structural_fingerprints = $layer2Sorted
-    layer4_orphan_appdata        = $layer4Sorted
-    top_folder_summaries         = $sortedSummaries
-    tier1_video_probes           = @($videoProbes | Select-Object -First 60)
-    tier3_ambiguous_videos       = @($ambiguousVideos | Select-Object -First 40)
-    ai_triage_preview            = @($aiDecisions)
+    layer4_orphan_appdata          = $layer4Sorted
+    top_folder_summaries           = $sortedSummaries
+    tier1_video_probes             = @($videoProbes | Where-Object { $null -ne $_ } | Select-Object -First 60)
+    tier3_ambiguous_videos         = @($ambiguousVideos | Where-Object { $null -ne $_ } | Select-Object -First 40)
+    ai_triage_preview              = @($aiDecisions | Where-Object { $null -ne $_ })
 }
 
 # Resolve a safe user output directory (NEVER write inside C:\Windows\System32 or any protected OS folder!)
@@ -1648,24 +1652,33 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
     }
 }
 
-$outParent = Split-Path -Parent $OutputPath
-if (-not [string]::IsNullOrWhiteSpace($outParent) -and (-not [System.IO.Directory]::Exists($outParent))) {
-    [void][System.IO.Directory]::CreateDirectory($outParent)
+try {
+    $outParent = Split-Path -Parent $OutputPath
+    if (-not [string]::IsNullOrWhiteSpace($outParent) -and (-not [System.IO.Directory]::Exists($outParent))) {
+        [void][System.IO.Directory]::CreateDirectory($outParent)
+    }
+    $jsonText = $report | ConvertTo-Json -Depth 8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($OutputPath, $jsonText, $utf8NoBom)
+    if (-not [System.IO.File]::Exists($OutputPath)) {
+        throw "Report file did not appear after WriteAllText: $OutputPath"
+    }
+} catch {
+    Write-Host ""
+    Write-Host "[ERROR] Failed to write JSON report to '$OutputPath': $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
 }
-
-$jsonText = $report | ConvertTo-Json -Depth 8
-[System.IO.File]::WriteAllText($OutputPath, $jsonText, [System.Text.UTF8Encoding]::new($false))
 
 Write-Host ""
 Write-Host "===================== DRY-RUN SUMMARY =====================" -ForegroundColor Green
-Write-Host ("  Time elapsed:          {0} ms" -f $stopwatch.ElapsedMilliseconds)
-Write-Host ("  Scanned:               {0} dirs, {1} files ({2})" -f $stats.dirs_scanned, $stats.files_scanned, (Format-Bytes -Bytes $stats.total_bytes_seen))
-Write-Host ("  Safety skipped:        {0} protected | {1} junctions/symlinks | {2} OneDrive cloud-only | {3} locked apps" -f $stats.skipped_protected, $stats.skipped_reparse_or_symlink, $stats.skipped_cloud_placeholders, $stats.skipped_locked_apps)
+Write-Host ("  Time elapsed:             {0} ms" -f $stopwatch.ElapsedMilliseconds)
+Write-Host ("  Scanned:                  {0} dirs, {1} files ({2})" -f $stats.dirs_scanned, $stats.files_scanned, (Format-Bytes -Bytes $stats.total_bytes_seen))
+Write-Host ("  Safety skipped:           {0} protected | {1} junctions/symlinks | {2} OneDrive cloud-only | {3} locked apps" -f $stats.skipped_protected, $stats.skipped_reparse_or_symlink, $stats.skipped_cloud_placeholders, $stats.skipped_locked_apps)
 Write-Host ("  Layer 1 (Known Rules):    {0} item(s) - {1}" -f $layer1Sorted.Count, (Format-Bytes -Bytes $layer1Bytes)) -ForegroundColor Cyan
 Write-Host ("  Layer 2 (Byte-Verified):  {0} item(s) - {1}" -f $layer2Sorted.Count, (Format-Bytes -Bytes $layer2Bytes)) -ForegroundColor Cyan
 Write-Host ("  Layer 4 (Orphan AppData): {0} candidate(s) - {1}" -f $layer4Sorted.Count, (Format-Bytes -Bytes $layer4Bytes)) -ForegroundColor Yellow
 Write-Host ("  Folder Summaries (>= {0} MB): {1}" -f $MinFolderMB, $sortedSummaries.Count)
-Write-Host ("  Videos Probed (Tier 1):   {0} ({1} ambiguous - est. Tier 3 visual cost: `${2})" -f $videoProbes.Count, $ambigCount, $estVisualUsd)
+Write-Host ("  Videos Probed (Tier 1):   {0} ({1} ambiguous - est. Tier 3 visual cost: `${2})" -f @($videoProbes).Count, $ambigCount, $estVisualUsd)
 Write-Host "===========================================================" -ForegroundColor Green
 Write-Host ""
 Write-Host "Saved anonymized JSON report to:" -ForegroundColor White

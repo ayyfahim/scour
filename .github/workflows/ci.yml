@@ -18,7 +18,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test scour-core and scour-cli
         run: cargo test -p scour-core -p scour-cli
-      - name: Validate Windows dry-run script syntax
+      - name: Validate & run Windows dry-run script end-to-end
         if: runner.os == 'Windows'
         shell: powershell
         run: |
@@ -29,7 +29,19 @@ jobs:
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
           }
-          Write-Host "PowerShell 5.1 parser verified scripts/scour-dryrun.ps1 cleanly."
+          $outJson = Join-Path $env:RUNNER_TEMP "ci-scour-dryrun-report.json"
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/scour-dryrun.ps1 -Paths @((Get-Location).Path) -SkipSystemRules -NoPrompt -OutputPath $outJson
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $outJson)) {
+            Write-Error "scour-dryrun.ps1 did not create $outJson"
+            exit 1
+          }
+          $parsed = Get-Content -LiteralPath $outJson -Raw | ConvertFrom-Json
+          if ($parsed.schema_version -ne "scour-dryrun/v1" -or $parsed.dry_run -ne $true) {
+            Write-Error "Invalid JSON report schema"
+            exit 1
+          }
+          Write-Host "PowerShell 5.1 end-to-end dry-run verified ($($parsed.scan_stats.files_scanned) files scanned)."
       - name: Build release CLI binary
         run: cargo build --release -p scour-cli
 

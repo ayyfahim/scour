@@ -626,27 +626,32 @@ mod tests {
 
     #[test]
     fn hierarchical_triage_descends_and_never_auto_selects() {
+        let (root_p, ep12_p, fam_p) = if cfg!(windows) {
+            (
+                r"D:\YouTube_Root",
+                r"D:\YouTube_Root\Ep12_Old",
+                r"D:\YouTube_Root\Family_Trip",
+            )
+        } else {
+            (
+                "/data/YouTube_Root",
+                "/data/YouTube_Root/Ep12_Old",
+                "/data/YouTube_Root/Family_Trip",
+            )
+        };
+
         let mut folders = BTreeMap::new();
         folders.insert(
-            PathBuf::from("/data/YouTube_Root"),
-            dummy_summary(
-                "/data/YouTube_Root",
-                vec!["/data/YouTube_Root/Ep12_Old", "/data/YouTube_Root/Family_Trip"],
-            ),
+            PathBuf::from(root_p),
+            dummy_summary(root_p, vec![ep12_p, fam_p]),
         );
-        folders.insert(
-            PathBuf::from("/data/YouTube_Root/Ep12_Old"),
-            dummy_summary("/data/YouTube_Root/Ep12_Old", vec![]),
-        );
-        folders.insert(
-            PathBuf::from("/data/YouTube_Root/Family_Trip"),
-            dummy_summary("/data/YouTube_Root/Family_Trip", vec![]),
-        );
+        folders.insert(PathBuf::from(ep12_p), dummy_summary(ep12_p, vec![]));
+        folders.insert(PathBuf::from(fam_p), dummy_summary(fam_p, vec![]));
 
         let res = run_hierarchical_triage(
             &MockBackend,
             &folders,
-            &[PathBuf::from("/data/YouTube_Root")],
+            &[PathBuf::from(root_p)],
             "Clean old YouTube projects. Never touch Family.",
             &CostBudget::default(),
             &SafetyGuard::default(),
@@ -656,7 +661,7 @@ mod tests {
         assert_eq!(res.stats.api_calls_made, 2);
         assert_eq!(res.stats.folders_descended, 1);
         assert_eq!(res.candidates.len(), 1);
-        assert_eq!(res.candidates[0].path, PathBuf::from("/data/YouTube_Root/Ep12_Old"));
+        assert_eq!(res.candidates[0].path, PathBuf::from(ep12_p));
         assert_eq!(res.candidates[0].confidence, Confidence::HighAi);
         assert!(!res.candidates[0].default_selected);
     }

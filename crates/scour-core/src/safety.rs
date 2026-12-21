@@ -669,13 +669,24 @@ mod tests {
 
     #[test]
     fn blocks_traversal_and_user_exclusions() {
-        let guard = SafetyGuard::default().with_exclusions(vec![PathBuf::from("/tmp/Taxes")]);
+        let excl = if cfg!(windows) {
+            PathBuf::from(r"D:\Taxes")
+        } else {
+            PathBuf::from("/tmp/Taxes")
+        };
+        let target = excl.join("2025.pdf");
+        let traversal = if cfg!(windows) {
+            PathBuf::from(r"D:\foo\..\bar")
+        } else {
+            PathBuf::from("/tmp/foo/../bar")
+        };
+        let guard = SafetyGuard::default().with_exclusions(vec![excl]);
         assert_eq!(
-            guard.check_protected(Path::new("/tmp/foo/../bar")),
+            guard.check_protected(&traversal),
             Some(ProtectionReason::TraversalSegment)
         );
         assert_eq!(
-            guard.check_protected(Path::new("/tmp/Taxes/2025.pdf")),
+            guard.check_protected(&target),
             Some(ProtectionReason::UserExcluded)
         );
     }
