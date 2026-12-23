@@ -308,8 +308,8 @@ mod tests {
             .collect();
 
         assert!(found.contains(&temp.join("installer")), "{found:?}");
-        assert!(found.contains(&temp.join("dump.db")), "{found:?}");
-        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(!found.contains(&temp.join("dump.db")), "{found:?}");
+        assert_eq!(found.len(), 1, "{found:?}");
 
         // The same folder contents outside Temp stay protected.
         let other = tmp.path().join("AppData").join("Local").join("SomeApp");
