@@ -807,14 +807,23 @@ fn parse_decisions_json(raw: &str) -> Result<Vec<AiDecision>> {
         .trim_end_matches("```")
         .trim();
 
-    if let Ok(env) = serde_json::from_str::<DecisionEnvelope>(trimmed) {
-        return Ok(env.decisions);
-    }
-    if let Ok(arr) = serde_json::from_str::<Vec<AiDecision>>(trimmed) {
-        return Ok(arr);
-    }
-    if let Ok(single) = serde_json::from_str::<AiDecision>(trimmed) {
-        return Ok(vec![single]);
+    // Chatty local models put sentences around the answer, so also try just the JSON part.
+    let inner = trimmed
+        .find(['{', '['])
+        .zip(trimmed.rfind(['}', ']']))
+        .and_then(|(start, end)| trimmed.get(start..=end))
+        .unwrap_or("");
+
+    for text in [trimmed, inner] {
+        if let Ok(env) = serde_json::from_str::<DecisionEnvelope>(text) {
+            return Ok(env.decisions);
+        }
+        if let Ok(arr) = serde_json::from_str::<Vec<AiDecision>>(text) {
+            return Ok(arr);
+        }
+        if let Ok(single) = serde_json::from_str::<AiDecision>(text) {
+            return Ok(vec![single]);
+        }
     }
     bail!("Failed to parse AI JSON response: {}", trimmed);
 }
@@ -822,6 +831,28 @@ fn parse_decisions_json(raw: &str) -> Result<Vec<AiDecision>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_wrapped_in_text_are_read_and_nonsense_is_an_error() {
+        let one = r#"{"anonymized_path":"D:\\A","action":"SKIP","confidence":0.9,"reason":"r"}"#;
+        for ok in [
+            format!("{{\"decisions\":[{one}]}}"),
+            format!("```json\n[{one}]\n```"),
+            one.to_string(),
+            format!("Sure! Here you go:\n{{\"decisions\":[{one}]}}\nHope this helps."),
+        ] {
+            assert_eq!(parse_decisions_json(&ok).unwrap().len(), 1, "{ok}");
+        }
+        for bad in [
+            "",
+            "I would delete everything.",
+            "{\"decisions\":[{\"anonymized_path\":\"D:\\\\A\"",
+            &one.replace("SKIP", "DELETE_NOW"),
+            "}{",
+        ] {
+            assert!(parse_decisions_json(bad).is_err(), "{bad}");
+        }
+    }
 
     struct MockBackend;
     impl AiBackend for MockBackend {

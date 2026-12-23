@@ -5,7 +5,7 @@
 .DESCRIPTION
     Mirrors `scour-core` logic directly in stock Windows PowerShell 5.1+ so you can test
     Scour's real scanning, Win32 safety guardrails, OneDrive/reparse protection, Layer 1/2/4
-    cache detection, Tier 1 MP4/MOV video metadata probing, and hierarchical folder summaries
+    cache detection, Tier 1 MP4/MOV/MKV video metadata probing, and hierarchical folder summaries
     on your Windows PC without compiling Rust/Qt or installing an app.
 
     Writes ONE anonymized JSON report (`scour-dryrun-report.json`) that you can share back
@@ -44,7 +44,7 @@ $ErrorActionPreference = "Continue"
 # ==============================================================================
 # Constants (Synced 1:1 with crates/scour-core)
 # ==============================================================================
-$SCRIPT_VERSION = "0.3.0"
+$SCRIPT_VERSION = "0.4.0"
 
 # Win32 file attributes (checked BEFORE ever opening any file so OneDrive never hydrates!)
 $ATTR_REPARSE_POINT          = 0x00000400
@@ -255,6 +255,11 @@ function Test-ScourProtectedPath {
     $rel = $stripped
     if ($stripped.Length -ge 2 -and $stripped[1] -eq ':') {
         $rel = $stripped.Substring(2)
+    } elseif ($stripped -match '^(volume\{[^\\]*|unc\\[^\\]+\\[^\\]+|\\\\[^\\]+\\[^\\]+)(\\.*)?$') {
+        # Volume{GUID}\..., UNC\server\share\... and \\server\share\...
+        $rel = if ($Matches.Count -gt 2) { $Matches[2] } else { "\" }
+    } elseif ($lower.StartsWith("\\")) {
+        return $true # Any other device path, such as \\.\PhysicalDrive0
     }
 
     # Refuse Alternate Data Streams (`:` anywhere after drive prefix)
@@ -667,6 +672,54 @@ function Test-DirHasPreciousMarkers {
     return $false
 }
 
+# Files with more than one name (hard links) take up their space only once. Windows only tells how
+# many names a file has through its own API. Where this cannot load, sizes are simply not corrected.
+$HARDLINK_MIN_BYTES = 65536   # asking for every tiny file would be slow and change nothing
+$HARDLINKS_READY = $false
+try {
+    if (-not ("ScourNative.HardLinks" -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+namespace ScourNative {
+    public static class HardLinks {
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        struct Info {
+            public uint Attributes;
+            public long Created, Accessed, Written;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(SafeFileHandle file, out Info info);
+
+        // Asks for no access to the content (0), and never follows links or fetches cloud files.
+        public static string IdIfShared(string path) {
+            string full = path.Length < 248 || path.StartsWith(@"\\") ? path : @"\\?\" + path;
+            using (SafeFileHandle file = CreateFileW(full, 0, 7, IntPtr.Zero, 3, 0x02300000, IntPtr.Zero)) {
+                Info info;
+                if (file.IsInvalid || !GetFileInformationByHandle(file, out info) || info.Links < 2) return null;
+                return info.Volume + ":" + info.IndexHigh + ":" + info.IndexLow;
+            }
+        }
+    }
+}
+'@
+    }
+    $HARDLINKS_READY = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+} catch {}
+
+# True when another name of the same file was counted before
+function Test-CountedHardLink {
+    param([System.IO.FileInfo]$File, [System.Collections.Generic.HashSet[string]]$Seen)
+    if (-not $HARDLINKS_READY -or $File.Length -lt $HARDLINK_MIN_BYTES) { return $false }
+    $id = [ScourNative.HardLinks]::IdIfShared($File.FullName)
+    if ([string]::IsNullOrEmpty($id)) { return $false }
+    return (-not $Seen.Add($id))
+}
+
 function Measure-DirSafe {
     param([string]$DirPath, [int]$MaxFiles = 200000)
     $totalBytes = [long]0
@@ -675,12 +728,14 @@ function Measure-DirSafe {
     $newestUtc = $null
     $skippedCloud = 0
     $skippedReparse = 0
+    $seenLinks = New-Object 'System.Collections.Generic.HashSet[string]'
+    $dedupedLinks = 0
 
     if ([System.IO.File]::Exists($DirPath)) {
         $fi = New-Object System.IO.FileInfo($DirPath)
         return [PSCustomObject]@{
             SizeBytes = $fi.Length; FileCount = [long]1; DirCount = [long]0
-            NewestUtc = (Get-EffectiveTouchUtc -Item $fi); SkippedCloud = 0; SkippedReparse = 0
+            NewestUtc = (Get-EffectiveTouchUtc -Item $fi); SkippedCloud = 0; SkippedReparse = 0; DedupedLinks = 0
         }
     }
 
@@ -704,7 +759,7 @@ function Measure-DirSafe {
                 if ($entry -is [System.IO.DirectoryInfo]) {
                     $stack.Push($entry.FullName)
                 } else {
-                    $totalBytes += $entry.Length
+                    if (Test-CountedHardLink -File $entry -Seen $seenLinks) { $dedupedLinks++ } else { $totalBytes += $entry.Length }
                     $fileCount++
                     $t = Get-EffectiveTouchUtc -Item $entry
                     if ($null -ne $t -and ($null -eq $newestUtc -or $t -gt $newestUtc)) {
@@ -723,23 +778,155 @@ function Measure-DirSafe {
         NewestUtc      = $newestUtc
         SkippedCloud   = $skippedCloud
         SkippedReparse = $skippedReparse
+        DedupedLinks   = $dedupedLinks
     }
 }
 
 # ==============================================================================
-# Tier 1: Pure-PowerShell MP4/MOV Container Metadata Parser (Skips mdat!)
+# Tier 1: Pure-PowerShell MP4/MOV + MKV/WebM Metadata Parser (Skips mdat!)
 # ==============================================================================
+$MAX_HEADER_BYTES = 2097152   # most bytes ever read from one end of a metadata block
+
+# Big-endian number. Only called for positions that exist in $Buf.
+function Get-BigEndian {
+    param([byte[]]$Buf, [long]$At, [int]$Length)
+    $v = [uint64]0
+    for ($i = 0; $i -lt $Length; $i++) { $v = ($v -shl 8) -bor [uint64]$Buf[$At + $i] }
+    return $v
+}
+
+function Read-FileRange {
+    param([System.IO.FileStream]$Stream, [long]$At, [long]$Length)
+    $buf = New-Object byte[] $Length
+    [void]$Stream.Seek($At, [System.IO.SeekOrigin]::Begin)
+    $got = 0
+    while ($got -lt $Length) {
+        $n = $Stream.Read($buf, $got, [int]($Length - $got))
+        if ($n -le 0) { break }
+        $got += $n
+    }
+    if ($got -lt $Length) { [System.Array]::Resize([ref]$buf, $got) }
+    return ,$buf
+}
+
+function Add-VideoClues {
+    param([byte[]]$Buf, [long]$At, [long]$Length, [object]$Meta)
+    $text = [System.Text.Encoding]::GetEncoding(28591).GetString($Buf, [int]$At, [int]$Length)
+    $text = [regex]::Replace($text, "[^\x20-\x7e]", " ").ToLowerInvariant()
+    if ($null -eq $Meta.Encoder) {
+        foreach ($pair in $KNOWN_EDITORS) {
+            if ($text.Contains($pair[0])) { $Meta.Encoder = $pair[1]; break }
+        }
+    }
+    if ($null -eq $Meta.CameraMaker) {
+        foreach ($pair in $KNOWN_CAMERAS) {
+            if ($text.Contains($pair[0])) { $Meta.CameraMaker = $pair[1]; break }
+        }
+    }
+    if ($text.Contains("location.iso6709") -or $text.Contains("gpslatitude") -or $text.Contains("com.apple.quicktime.location")) {
+        $Meta.HasGpsTag = $true
+    }
+}
+
+function Set-LargestPicture {
+    param([object]$Meta, [long]$Width, [long]$Height)
+    $known = if ($null -eq $Meta.Width) { [long]0 } else { [long]$Meta.Width * [long]$Meta.Height }
+    if (($Width * $Height) -gt $known) { $Meta.Width = $Width; $Meta.Height = $Height }
+}
+
+# Length (mvhd) and picture size (tkhd) from the boxes between $At and $End
+function Read-MoovBoxes {
+    param([byte[]]$Buf, [long]$At, [long]$End, [object]$Meta, [bool]$InTrack)
+    while (($At + 8) -le $End) {
+        $size = [long](Get-BigEndian -Buf $Buf -At $At -Length 4)
+        if ($size -lt 8) { return }
+        $kind = [System.Text.Encoding]::ASCII.GetString($Buf, [int]($At + 4), 4)
+        $body = $At + 8
+        $bodyEnd = [Math]::Min($At + $size, $End)
+        # Version 1 stores times as 64-bit numbers, which shifts everything after them
+        $long = ($body -lt $bodyEnd) -and ($Buf[$body] -eq 1)
+        if ($kind -ceq "mvhd" -and -not $InTrack) {
+            $scaleAt = if ($long) { 20 } else { 12 }
+            $width = if ($long) { 8 } else { 4 }
+            if (($body + $scaleAt + 4 + $width) -le $bodyEnd) {
+                $scale = [double](Get-BigEndian -Buf $Buf -At ($body + $scaleAt) -Length 4)
+                $length = Get-BigEndian -Buf $Buf -At ($body + $scaleAt + 4) -Length $width
+                $unknown = if ($long) { [uint64]::MaxValue } else { [uint64][uint32]::MaxValue }
+                if ($scale -gt 0 -and $length -ne $unknown) { $Meta.DurationSecs = [double]$length / $scale }
+            }
+        } elseif ($kind -ceq "trak" -and -not $InTrack) {
+            Read-MoovBoxes -Buf $Buf -At $body -End $bodyEnd -Meta $Meta -InTrack $true
+        } elseif ($kind -ceq "tkhd" -and $InTrack) {
+            $sizeAt = if ($long) { 88 } else { 76 }
+            if (($body + $sizeAt + 8) -le $bodyEnd) {
+                $w = [long](Get-BigEndian -Buf $Buf -At ($body + $sizeAt) -Length 2)
+                $h = [long](Get-BigEndian -Buf $Buf -At ($body + $sizeAt + 4) -Length 2)
+                # The first entry of the matrix is 0 when the picture is turned sideways
+                if ((Get-BigEndian -Buf $Buf -At ($body + $sizeAt - 36) -Length 4) -eq 0) { $w, $h = $h, $w }
+                Set-LargestPicture -Meta $Meta -Width $w -Height $h
+            }
+        }
+        $At += $size
+    }
+}
+
+# Length, picture size and writing app from the start of an MKV/WebM file
+function Read-MatroskaElements {
+    param([byte[]]$Buf, [long]$At, [long]$End, [object]$Meta, [int]$Depth)
+    $scaleNs = [double]1000000
+    $length = $null
+    $w = [long]0
+    $h = [long]0
+    while ($At -lt $End) {
+        $idLen = 1
+        while ($idLen -le 4 -and ($Buf[$At] -band (0x100 -shr $idLen)) -eq 0) { $idLen++ }
+        if ($idLen -gt 4 -or ($At + $idLen) -ge $End) { break }
+        $id = (Get-BigEndian -Buf $Buf -At $At -Length $idLen).ToString("X")
+        $At += $idLen
+        $sizeLen = 1
+        while ($sizeLen -le 8 -and ($Buf[$At] -band (0x100 -shr $sizeLen)) -eq 0) { $sizeLen++ }
+        if ($sizeLen -gt 8 -or ($At + $sizeLen) -gt $End) { break }
+        $mask = ([uint64]1 -shl (7 * $sizeLen)) - [uint64]1
+        $size = (Get-BigEndian -Buf $Buf -At $At -Length $sizeLen) -band $mask
+        $At += $sizeLen
+        # All ones means "unknown size": everything up to the end belongs to it
+        $bodyEnd = if ($size -eq $mask -or $size -gt [uint64]($End - $At)) { $End } else { $At + [long]$size }
+        $len = [int]($bodyEnd - $At)
+        if ($id -eq "1F43B675") { break }   # first Cluster: picture data starts here
+        if (@("18538067", "1654AE6B", "AE", "E0", "1549A966") -contains $id) {
+            if ($Depth -lt 5) { Read-MatroskaElements -Buf $Buf -At $At -End $bodyEnd -Meta $Meta -Depth ($Depth + 1) }
+        } elseif ($id -eq "2AD7B1" -and $len -le 8) {
+            $scaleNs = [double](Get-BigEndian -Buf $Buf -At $At -Length $len)
+        } elseif ($id -eq "4489" -and ($len -eq 4 -or $len -eq 8)) {
+            $raw = New-Object byte[] $len
+            [System.Array]::Copy($Buf, $At, $raw, 0, $len)
+            [System.Array]::Reverse($raw)
+            $length = if ($len -eq 4) { [double][System.BitConverter]::ToSingle($raw, 0) } else { [System.BitConverter]::ToDouble($raw, 0) }
+        } elseif ($id -eq "4D80" -or $id -eq "5741") {
+            Add-VideoClues -Buf $Buf -At $At -Length $len -Meta $Meta
+        } elseif ($id -eq "B0" -and $len -le 4) {
+            $w = [long](Get-BigEndian -Buf $Buf -At $At -Length $len)
+        } elseif ($id -eq "BA" -and $len -le 4) {
+            $h = [long](Get-BigEndian -Buf $Buf -At $At -Length $len)
+        }
+        $At = $bodyEnd
+    }
+    if ($null -ne $length) {
+        $secs = $length * $scaleNs / 1e9
+        if ($secs -gt 0 -and -not [double]::IsInfinity($secs)) { $Meta.DurationSecs = $secs }
+    }
+    Set-LargestPicture -Meta $Meta -Width $w -Height $h
+}
+
 function Get-VideoContainerMeta {
     param([string]$FilePath)
     $result = [PSCustomObject]@{
-        Encoder     = $null
-        CameraMaker = $null
-        HasGpsTag   = $false
-    }
-
-    $ext = [System.IO.Path]::GetExtension($FilePath).ToLowerInvariant()
-    if ($ext -ne ".mp4" -and $ext -ne ".mov" -and $ext -ne ".m4v") {
-        return $result
+        Encoder      = $null
+        CameraMaker  = $null
+        HasGpsTag    = $false
+        DurationSecs = $null
+        Width        = $null
+        Height       = $null
     }
 
     $fs = $null
@@ -750,83 +937,68 @@ function Get-VideoContainerMeta {
 
         $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         $fileLen = $fs.Length
+        $magic = Read-FileRange -Stream $fs -At 0 -Length 4
+        if ($magic.Length -eq 4 -and (Get-BigEndian -Buf $magic -At 0 -Length 4) -eq 440786851) {   # 1A 45 DF A3
+            $head = Read-FileRange -Stream $fs -At 0 -Length ([Math]::Min($fileLen, $MAX_HEADER_BYTES))
+            Read-MatroskaElements -Buf $head -At 0 -End $head.Length -Meta $result -Depth 0
+            return $result
+        }
+
         $offset = [long]0
         $boxes = 0
-        $hdr = New-Object byte[] 8
-        $extBuf = New-Object byte[] 8
-
         while (($offset + 8) -le $fileLen -and $boxes -lt 64) {
             $boxes++
-            [void]$fs.Seek($offset, [System.IO.SeekOrigin]::Begin)
-            if ($fs.Read($hdr, 0, 8) -lt 8) { break }
-
-            # Big-endian uint32 box size
-            $size32 = ([uint64]$hdr[0] -shl 24) -bor ([uint64]$hdr[1] -shl 16) -bor ([uint64]$hdr[2] -shl 8) -bor ([uint64]$hdr[3])
+            $hdr = Read-FileRange -Stream $fs -At $offset -Length ([Math]::Min(16, $fileLen - $offset))
             $boxType = [System.Text.Encoding]::ASCII.GetString($hdr, 4, 4)
-
-            $boxSize = [uint64]0
-            $hdrLen = [uint64]8
-            if ($size32 -eq 1) {
-                if ($fs.Read($extBuf, 0, 8) -lt 8) { break }
-                $boxSize = ([uint64]$extBuf[0] -shl 56) -bor ([uint64]$extBuf[1] -shl 48) -bor ([uint64]$extBuf[2] -shl 40) -bor ([uint64]$extBuf[3] -shl 32) -bor ([uint64]$extBuf[4] -shl 24) -bor ([uint64]$extBuf[5] -shl 16) -bor ([uint64]$extBuf[6] -shl 8) -bor ([uint64]$extBuf[7])
+            $boxSize = Get-BigEndian -Buf $hdr -At 0 -Length 4
+            $hdrLen = 8
+            if ($boxSize -eq 1) {
+                if ($hdr.Length -lt 16) { break }
+                $boxSize = Get-BigEndian -Buf $hdr -At 8 -Length 8
                 $hdrLen = 16
-            } elseif ($size32 -eq 0) {
+            } elseif ($boxSize -eq 0) {
                 $boxSize = [uint64]($fileLen - $offset)
-            } else {
-                $boxSize = $size32
             }
-
             if ($boxSize -lt $hdrLen) { break }
 
-            # Jump straight over gigabytes of `mdat`; only inspect `moov`/`udta`/`meta` (capped at 1 MB)
+            # Jump straight over gigabytes of `mdat`; only look inside `moov`/`udta`/`meta`
             if ($boxType -ceq "moov" -or $boxType -ceq "udta" -or $boxType -ceq "meta") {
-                $payLen = [int][Math]::Min([double]($boxSize - $hdrLen), 1048576.0)
-                if ($payLen -gt 0) {
-                    $buf = New-Object byte[] $payLen
-                    $read = $fs.Read($buf, 0, $payLen)
-                    if ($read -gt 0) {
-                        $sb = New-Object System.Text.StringBuilder($read)
-                        for ($i = 0; $i -lt $read; $i++) {
-                            $b = $buf[$i]
-                            if ($b -ge 32 -and $b -le 126) {
-                                [void]$sb.Append([char]$b)
-                            } else {
-                                [void]$sb.Append(' ')
-                            }
-                        }
-                        $text = $sb.ToString().ToLowerInvariant()
-                        if ($null -eq $result.Encoder) {
-                            foreach ($pair in $KNOWN_EDITORS) {
-                                if ($text.Contains($pair[0])) {
-                                    $result.Encoder = $pair[1]
-                                    break
-                                }
-                            }
-                        }
-                        if ($null -eq $result.CameraMaker) {
-                            foreach ($pair in $KNOWN_CAMERAS) {
-                                if ($text.Contains($pair[0])) {
-                                    $result.CameraMaker = $pair[1]
-                                    break
-                                }
-                            }
-                        }
-                        if ($text.Contains("location.iso6709") -or $text.Contains("gpslatitude") -or $text.Contains("com.apple.quicktime.location")) {
-                            $result.HasGpsTag = $true
-                        }
-                    }
+                $start = $offset + $hdrLen
+                $payLen = $fileLen - $start
+                if ([uint64]($boxSize - $hdrLen) -lt [uint64]$payLen) { $payLen = [long]($boxSize - $hdrLen) }
+                $headLen = [Math]::Min($payLen, $MAX_HEADER_BYTES)
+                $buf = Read-FileRange -Stream $fs -At $start -Length $headLen
+                Add-VideoClues -Buf $buf -At 0 -Length $buf.Length -Meta $result
+                if ($boxType -ceq "moov") { Read-MoovBoxes -Buf $buf -At 0 -End $buf.Length -Meta $result -InTrack $false }
+
+                # Long videos have a big `moov`, and the editor and camera tags sit at its end
+                $tailLen = [Math]::Min($payLen - $headLen, $MAX_HEADER_BYTES)
+                if ($tailLen -gt 0) {
+                    $buf = Read-FileRange -Stream $fs -At ($start + $payLen - $tailLen) -Length $tailLen
+                    Add-VideoClues -Buf $buf -At 0 -Length $buf.Length -Meta $result
                 }
             }
 
-            $nextOffset = $offset + [long]$boxSize
-            if ($nextOffset -le $offset) { break }
-            $offset = $nextOffset
+            if ($boxSize -ge [uint64]($fileLen - $offset)) { break }
+            $offset += [long]$boxSize
         }
     } catch {} finally {
         if ($null -ne $fs) { $fs.Dispose() }
     }
 
     return $result
+}
+
+# Such as "12m05s 1920x1080", or empty when unknown
+function Get-VideoShape {
+    param([object]$Meta)
+    $parts = @()
+    if ($null -ne $Meta.DurationSecs) {
+        $secs = [long][Math]::Round($Meta.DurationSecs, [System.MidpointRounding]::AwayFromZero)
+        $parts += ("{0}m{1:00}s" -f [Math]::Floor($secs / 60), ($secs % 60))
+    }
+    if ($null -ne $Meta.Width) { $parts += ("{0}x{1}" -f $Meta.Width, $Meta.Height) }
+    return ($parts -join " ")
 }
 
 function Test-AmbiguousVideo {
@@ -842,6 +1014,8 @@ function Test-AmbiguousVideo {
     foreach ($prefix in @("c0", "c1", "dsc_", "mvi_", "gx0", "gh0", "dji_", "vid_", "img_", "pxl_", "mov_")) {
         if ($lower.StartsWith($prefix)) { return $true }
     }
+    # Names made of digits only, such as 20240131_0001.mp4
+    if ([regex]::IsMatch([System.IO.Path]::GetFileNameWithoutExtension($lower), "^[0-9_-]*$")) { return $true }
     if ($null -ne $VideoMeta.CameraMaker) { return $true }
     return $false
 }
@@ -900,6 +1074,9 @@ function Invoke-Layer1KnownRules {
             (Join-SafePath $env:LOCALAPPDATA "BraveSoftware\Brave-Browser\User Data\*\Code Cache"),
             (Join-SafePath $env:LOCALAPPDATA "BraveSoftware\Brave-Browser\User Data\*\GPUCache")
         )},
+        @{ Id="vivaldi-http-cache"; Name="Vivaldi HTTP Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("vivaldi"); LockRel="..\..\..\lockfile"; Paths=@(
+            (Join-SafePath $env:LOCALAPPDATA "Vivaldi\User Data\*\Cache\Cache_Data")
+        )},
         @{ Id="firefox-cache"; Name="Firefox Disk & Startup Cache"; Category="browsers"; Risk="safe"; MinAge=0; Procs=@("firefox"); LockRel=""; Paths=@(
             (Join-SafePath $env:LOCALAPPDATA "Mozilla\Firefox\Profiles\*\cache2"),
             (Join-SafePath $env:LOCALAPPDATA "Mozilla\Firefox\Profiles\*\startupCache")
@@ -915,7 +1092,8 @@ function Invoke-Layer1KnownRules {
         )},
         @{ Id="new-outlook-webview"; Name="Outlook (New) WebView2 Cache"; Category="apps"; Risk="safe"; MinAge=0; Procs=@("olk"); LockRel=""; Paths=@(
             (Join-SafePath $env:LOCALAPPDATA "Microsoft\Olk\EBWebView\Default\Cache\Cache_Data"),
-            (Join-SafePath $env:LOCALAPPDATA "Microsoft\Olk\EBWebView\Default\Code Cache")
+            (Join-SafePath $env:LOCALAPPDATA "Microsoft\Olk\EBWebView\Default\Code Cache"),
+            (Join-SafePath $env:LOCALAPPDATA "Microsoft\Olk\logs")
         )},
         @{ Id="squirrel-temp"; Name="Squirrel Auto-Updater Temp"; Category="apps"; Risk="safe"; MinAge=2; Procs=@(); LockRel=""; Paths=@(
             (Join-SafePath $env:LOCALAPPDATA "SquirrelTemp")
@@ -926,6 +1104,46 @@ function Invoke-Layer1KnownRules {
             (Join-SafePath $env:LOCALAPPDATA "uv\cache"),
             (Join-SafePath $env:LOCALAPPDATA "NuGet\v3-cache"),
             (Join-SafePath $env:USERPROFILE ".gradle\caches")
+        )},
+        @{ Id="vscode-cache"; Name="VS Code Cache"; Category="developer"; Risk="safe"; MinAge=0; Procs=@("Code"); LockRel=""; Paths=@(
+            (Join-SafePath $env:APPDATA "Code\Cache\Cache_Data"),
+            (Join-SafePath $env:APPDATA "Code\Code Cache"),
+            (Join-SafePath $env:APPDATA "Code\GPUCache"),
+            (Join-SafePath $env:APPDATA "Code\CachedData"),
+            (Join-SafePath $env:APPDATA "Code\CachedExtensionVSIXs")
+        )},
+        @{ Id="cursor-cache"; Name="Cursor Cache"; Category="developer"; Risk="safe"; MinAge=0; Procs=@("Cursor"); LockRel=""; Paths=@(
+            (Join-SafePath $env:APPDATA "Cursor\Cache\Cache_Data"),
+            (Join-SafePath $env:APPDATA "Cursor\Code Cache"),
+            (Join-SafePath $env:APPDATA "Cursor\GPUCache"),
+            (Join-SafePath $env:APPDATA "Cursor\CachedData"),
+            (Join-SafePath $env:APPDATA "Cursor\CachedExtensionVSIXs")
+        )},
+        @{ Id="windsurf-cache"; Name="Windsurf Cache"; Category="developer"; Risk="safe"; MinAge=0; Procs=@("Windsurf"); LockRel=""; Paths=@(
+            (Join-SafePath $env:APPDATA "Windsurf\Cache\Cache_Data"),
+            (Join-SafePath $env:APPDATA "Windsurf\Code Cache"),
+            (Join-SafePath $env:APPDATA "Windsurf\GPUCache"),
+            (Join-SafePath $env:APPDATA "Windsurf\CachedData"),
+            (Join-SafePath $env:APPDATA "Windsurf\CachedExtensionVSIXs")
+        )},
+        @{ Id="steam-web-cache"; Name="Steam Store & Community Web Cache"; Category="gaming"; Risk="safe"; MinAge=0; Procs=@("steam", "steamwebhelper"); LockRel=""; Paths=@(
+            (Join-SafePath $env:LOCALAPPDATA "Steam\htmlcache\Cache\Cache_Data"),
+            (Join-SafePath $env:LOCALAPPDATA "Steam\htmlcache\Code Cache"),
+            (Join-SafePath $env:LOCALAPPDATA "Steam\htmlcache\GPUCache"),
+            (Join-SafePath $env:LOCALAPPDATA "Steam\htmlcache\Default\Cache\Cache_Data"),
+            (Join-SafePath $env:LOCALAPPDATA "Steam\htmlcache\Default\Code Cache"),
+            (Join-SafePath $env:LOCALAPPDATA "Steam\htmlcache\Default\GPUCache")
+        )},
+        @{ Id="new-teams-webview-cache"; Name="Microsoft Teams (New) WebView2 Cache"; Category="apps"; Risk="safe"; MinAge=0; Procs=@("ms-teams"); LockRel=""; Paths=@(
+            (Join-SafePath $env:LOCALAPPDATA "Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\*\Cache\Cache_Data"),
+            (Join-SafePath $env:LOCALAPPDATA "Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\*\Code Cache"),
+            (Join-SafePath $env:LOCALAPPDATA "Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\*\GPUCache")
+        )},
+        @{ Id="cargo-pnpm-package-caches"; Name="Rust Cargo & pnpm Package Caches"; Category="developer"; Risk="rebuildable"; MinAge=14; Procs=@("cargo", "rustc", "rust-analyzer", "pnpm", "node"); LockRel=""; Paths=@(
+            (Join-SafePath $env:USERPROFILE ".cargo\registry\cache"),
+            (Join-SafePath $env:USERPROFILE ".cargo\registry\src"),
+            (Join-SafePath $env:LOCALAPPDATA "pnpm-cache"),
+            (Join-SafePath $env:LOCALAPPDATA "pnpm\store\*\files")
         )},
         @{ Id="gpu-shader-caches"; Name="DirectX / NVIDIA / AMD / Intel Shader Caches"; Category="gpu"; Risk="rebuildable_stutter"; MinAge=14; Procs=@(); LockRel=""; Paths=@(
             (Join-SafePath $env:LOCALAPPDATA "D3DSCache"),
@@ -1404,6 +1622,7 @@ function Test-FastPrunableCacheDir {
 # never written to the report.
 $AI_NODES = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
 $MAX_LARGE_FILES_PER_FOLDER = 200
+$SEEN_HARDLINKS = New-Object 'System.Collections.Generic.HashSet[string]'
 
 function Add-LargeFile {
     param(
@@ -1435,6 +1654,9 @@ function Add-LargeFile {
             encoder         = $vmeta.Encoder
             camera_maker    = $vmeta.CameraMaker
             has_gps_tag     = $vmeta.HasGpsTag
+            duration_secs   = $vmeta.DurationSecs
+            width           = $vmeta.Width
+            height          = $vmeta.Height
             is_cloud_synced = $IsCloudSynced
             ambiguous       = $isAmbig
             neighbor_clues  = @($NeighborClues.ToArray() | Select-Object -First 5)
@@ -1448,6 +1670,11 @@ function Add-LargeFile {
         if ($null -ne $vmeta.CameraMaker) {
             $line += " | cam=" + $vmeta.CameraMaker
             $facts += ", filmed on " + $vmeta.CameraMaker
+        }
+        $shape = Get-VideoShape -Meta $vmeta
+        if ($shape -ne "") {
+            $line += " | video=" + $shape
+            $facts += ", video " + $shape
         }
     }
     if ($clues.Count -gt 0) {
@@ -1517,6 +1744,7 @@ function Invoke-ScourWalkDir {
         $Stats.total_bytes_seen += $m.SizeBytes
         $Stats.skipped_cloud_placeholders += $m.SkippedCloud
         $Stats.skipped_reparse_or_symlink += $m.SkippedReparse
+        $Stats.deduplicated_hardlinks += $m.DedupedLinks
         return [PSCustomObject]@{
             TotalSize   = $m.SizeBytes
             FileCount   = $m.FileCount
@@ -1533,6 +1761,7 @@ function Invoke-ScourWalkDir {
         $Stats.total_bytes_seen += $m.SizeBytes
         $Stats.skipped_cloud_placeholders += $m.SkippedCloud
         $Stats.skipped_reparse_or_symlink += $m.SkippedReparse
+        $Stats.deduplicated_hardlinks += $m.DedupedLinks
 
         [void](Inspect-DirFingerprints `
             -DirPath $DirPath `
@@ -1657,10 +1886,15 @@ function Invoke-ScourWalkDir {
         } else {
             $fSize = [long]0
             try { $fSize = $entry.Length } catch { continue }
+            $countedSize = $fSize
+            if (Test-CountedHardLink -File $entry -Seen $SEEN_HARDLINKS) {
+                $Stats.deduplicated_hardlinks++
+                $countedSize = [long]0
+            }
             $Stats.files_scanned++
-            $Stats.total_bytes_seen += $fSize
-            $directSize += $fSize
-            $totalSize += $fSize
+            $Stats.total_bytes_seen += $countedSize
+            $directSize += $countedSize
+            $totalSize += $countedSize
             $fileCount++
 
             $t = Get-EffectiveTouchUtc -Item $entry
@@ -1857,7 +2091,10 @@ function Get-PlainNames {
     param([string]$Text)
     $marker = [regex]::Match($Text, "named|called|containing", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     $listText = if ($marker.Success) { $Text.Substring($marker.Index + $marker.Length) } else { $Text }
-    $isShort = @($Text.Split([char[]]" `t", [System.StringSplitOptions]::RemoveEmptyEntries)).Count -le 2
+    # After a colon, every item of a list may be a short lowercase name: ": wedding, family, tax papers"
+    $items = @($Text)
+    if ($Text.TrimStart().StartsWith(":")) { $items = $Text.TrimStart().Substring(1).Split([char[]]",/&;") }
+    $isShort = @($items | Where-Object { @($_.Split([char[]]" `t", [System.StringSplitOptions]::RemoveEmptyEntries)).Count -gt 2 }).Count -eq 0
     $names = @()
     foreach ($part in $listText.Split([char[]]",/&;")) {
         $current = @()
@@ -2195,6 +2432,7 @@ $stats = @{
     skipped_reparse_or_symlink = [long]0
     skipped_cloud_placeholders = [long]0
     skipped_locked_apps        = [long]0
+    deduplicated_hardlinks     = [long]0
     skipped_errors             = [long]0
 }
 
@@ -2419,6 +2657,7 @@ $report = [ordered]@{
         skipped_reparse_or_symlink = $stats.skipped_reparse_or_symlink
         skipped_cloud_placeholders = $stats.skipped_cloud_placeholders
         skipped_locked_apps        = $stats.skipped_locked_apps
+        deduplicated_hardlinks     = $stats.deduplicated_hardlinks
         skipped_errors             = $stats.skipped_errors
     }
     totals           = [ordered]@{
