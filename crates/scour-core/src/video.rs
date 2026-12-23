@@ -189,31 +189,6 @@ pub fn looks_like_ambiguous_video(clue: &FileClue, neighbor_clues: &[String]) ->
     looks_generic_name || clue.video_camera_maker.is_some()
 }
 
-/// Tier 3 cost estimator: estimates token count & USD cost for visual contact-sheet triage
-/// using Gemini Flash (~258 tokens per 768x512 JPEG + ~150 prompt/output tokens).
-#[derive(Debug, Clone, Copy)]
-pub struct VisualScanEstimate {
-    pub video_count: usize,
-    pub estimated_input_tokens: u64,
-    pub estimated_output_tokens: u64,
-    pub estimated_usd: f64,
-}
-
-pub fn estimate_visual_scan_cost(video_count: usize) -> VisualScanEstimate {
-    let input_tokens = (video_count as u64) * 360;
-    let output_tokens = (video_count as u64) * 60;
-    // Conservative Gemini Flash blended rate (~$0.15 / 1M input, ~$0.60 / 1M output).
-    let usd = (input_tokens as f64 / 1_000_000.0) * 0.15
-        + (output_tokens as f64 / 1_000_000.0) * 0.60;
-
-    VisualScanEstimate {
-        video_count,
-        estimated_input_tokens: input_tokens,
-        estimated_output_tokens: output_tokens,
-        estimated_usd: usd,
-    }
-}
-
 /// Tier 2: Build a compact 768x512 2x3 JPEG contact sheet (~50 KB) locally using fast keyframe
 /// seeking (`-ss` before `-i`), never decoding or uploading the full video.
 pub fn generate_contact_sheet(video_path: &Path, output_jpeg: &Path) -> Result<PathBuf> {
@@ -430,12 +405,5 @@ mod tests {
         assert_eq!(phone_meta.camera_maker.as_deref(), Some("Apple"));
         assert!(phone_meta.has_gps_tag);
         assert!(phone_meta.encoder.is_none());
-    }
-
-    #[test]
-    fn visual_cost_estimate_stays_pennies() {
-        let est = estimate_visual_scan_cost(20);
-        assert_eq!(est.video_count, 20);
-        assert!(est.estimated_usd < 0.01);
     }
 }

@@ -1,7 +1,11 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use scour_core::ai::{resolve_rulebook, run_visual_video_triage, AiConfig, AiProvider, HttpAiBackend};
-use scour_core::quarantine::QuarantineManager;
+use scour_core::ai::{
+    resolve_rulebook, run_visual_video_triage, AiConfig, AiProvider, HttpAiBackend,
+    DEFAULT_GEMINI_MODEL, DEFAULT_OLLAMA_MODEL, DEFAULT_OPENAI_MODEL,
+};
+use scour_core::config;
+use scour_core::rules::measure_dir_safe;
 use scour_core::secrets;
 use scour_core::types::{format_bytes, CleanupCandidate, Confidence, CostBudget, ScanConfig};
 use scour_core::video;
@@ -54,7 +58,7 @@ enum Commands {
         /// AI provider backend.
         #[arg(long, value_enum, default_value_t = ProviderArg::Gemini)]
         provider: ProviderArg,
-        /// Model name (e.g. gemini-2.5-flash, gpt-4o-mini, qwen2.5:7b).
+        /// Model name (default: gemini-decision-2, gpt-6-luna, or qwen2.5:7b for Ollama).
         #[arg(long)]
         model: Option<String>,
         /// Custom OpenAI-compatible or Ollama base URL (e.g. http://localhost:11434/v1).
@@ -177,9 +181,10 @@ fn main() -> Result<()> {
             exclude,
             json,
         } => {
+            let exclude = all_exclusions(exclude)?;
             let engine = ScourEngine::with_exclusions(exclude.clone());
             let cfg = ScanConfig {
-                roots: paths,
+                roots: absolute_all(paths)?,
                 min_folder_size_bytes: min_folder_mb * 1024 * 1024,
                 min_candidate_bytes: min_candidate_kb * 1024,
                 excluded_paths: exclude,
@@ -211,14 +216,15 @@ fn main() -> Result<()> {
             print_candidates(&report.candidates);
 
             if !report.ambiguous_videos.is_empty() {
-                let est = video::estimate_visual_scan_cost(report.ambiguous_videos.len());
+                let count = report.ambiguous_videos.len();
+                let est = AiConfig::gemini_default(String::new()).estimate_visual_usd(count, "");
                 println!(
                     "\n[Tier 3 Opt-In] Found {} ambiguous large video(s) that metadata alone couldn't classify.",
-                    est.video_count
+                    count
                 );
                 println!(
-                    "  Run `scour ai <path> --visual-videos` to inspect 2x3 contact sheets (est. cost: ${:.4}).",
-                    est.estimated_usd
+                    "  Run `scour ai <path> --visual-videos` to inspect 2x3 contact sheets (est. cost with the default model: ${:.4}).",
+                    est
                 );
             }
         }
@@ -236,9 +242,10 @@ fn main() -> Result<()> {
             exclude,
             json,
         } => {
+            let exclude = all_exclusions(exclude)?;
             let engine = ScourEngine::with_exclusions(exclude.clone());
             let cfg = ScanConfig {
-                roots: paths,
+                roots: absolute_all(paths)?,
                 min_folder_size_bytes: min_folder_mb * 1024 * 1024,
                 excluded_paths: exclude,
                 ..Default::default()
@@ -247,11 +254,16 @@ fn main() -> Result<()> {
             let report = engine.scan(&cfg, false)?;
             let rulebook_text = resolve_rulebook(&rulebook)?;
 
-            let api_key = secrets::load_api_key().unwrap_or_default();
+            let api_key = match provider {
+                ProviderArg::Gemini => secrets::load_api_key(AiProvider::Gemini),
+                ProviderArg::Openai => secrets::load_api_key(AiProvider::OpenAiCompatible),
+                ProviderArg::Ollama => None,
+            }
+            .unwrap_or_default();
             let ai_cfg = match provider {
                 ProviderArg::Gemini => AiConfig {
                     provider: AiProvider::Gemini,
-                    model: model.unwrap_or_else(|| "gemini-2.5-flash".to_string()),
+                    model: model.unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string()),
                     base_url,
                     api_key,
                     budget: CostBudget {
@@ -262,7 +274,7 @@ fn main() -> Result<()> {
                 },
                 ProviderArg::Openai => AiConfig {
                     provider: AiProvider::OpenAiCompatible,
-                    model: model.unwrap_or_else(|| "gpt-4o-mini".to_string()),
+                    model: model.unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string()),
                     base_url,
                     api_key,
                     budget: CostBudget {
@@ -273,7 +285,7 @@ fn main() -> Result<()> {
                 },
                 ProviderArg::Ollama => AiConfig {
                     provider: AiProvider::OpenAiCompatible,
-                    model: model.unwrap_or_else(|| "qwen2.5:7b".to_string()),
+                    model: model.unwrap_or_else(|| DEFAULT_OLLAMA_MODEL.to_string()),
                     base_url: Some(
                         base_url.unwrap_or_else(|| "http://localhost:11434/v1".to_string()),
                     ),
@@ -295,13 +307,33 @@ fn main() -> Result<()> {
             )?;
 
             if visual_videos && !report.ambiguous_videos.is_empty() {
-                let visual_cands = run_visual_video_triage(
+                // Both passes share one budget.
+                match run_visual_video_triage(
                     &backend,
                     &report.ambiguous_videos,
                     &rulebook_text,
+                    &ai_cfg.budget.remaining_after(&ai_res.stats),
                     &engine.guard,
-                )?;
-                ai_res.candidates.extend(visual_cands);
+                ) {
+                    Ok(visual) => {
+                        // What the AI saw in the frames replaces its guess from the file name.
+                        ai_res
+                            .candidates
+                            .retain(|c| !visual.candidates.iter().any(|v| v.path == c.path));
+                        ai_res.candidates.extend(visual.candidates);
+                        ai_res.stats.api_calls_made += visual.stats.api_calls_made;
+                        ai_res.stats.estimated_usd += visual.stats.estimated_usd;
+                        ai_res.stats.budget_exhausted |= visual.stats.budget_exhausted;
+                        ai_res.error = ai_res.error.or(visual.error);
+                    }
+                    Err(err) => ai_res.error = Some(format!("{err:#}")),
+                }
+            }
+            if let Some(ref err) = ai_res.error {
+                eprintln!("The AI run stopped early: {err}. Results so far are shown.");
+            }
+            if ai_res.stats.budget_exhausted {
+                eprintln!("Stopped at your spend/call limit, so some folders were not checked.");
             }
 
             if json {
@@ -310,7 +342,7 @@ fn main() -> Result<()> {
             }
 
             println!(
-                "AI Triage Complete (Dry-Run Only) — {} API call(s), {} folders evaluated, est. ${:.4}",
+                "AI Triage Complete (Dry-Run Only) — {} API call(s), {} folders/files evaluated, est. ${:.4}",
                 ai_res.stats.api_calls_made,
                 ai_res.stats.folders_evaluated,
                 ai_res.stats.estimated_usd
@@ -326,14 +358,16 @@ fn main() -> Result<()> {
         }
 
         Commands::Quarantine { action } => {
-            let engine = ScourEngine::default();
+            let engine = ScourEngine::with_exclusions(all_exclusions(Vec::new())?);
             match action {
                 QuarantineCmd::List { root } => {
-                    let q_root = root.unwrap_or_else(|| engine.quarantine_root_for(std::path::Path::new(".")));
-                    let entries = engine.quarantine.list_entries(&q_root)?;
-                    if entries.is_empty() {
-                        println!("Quarantine is empty ({}).", q_root.display());
-                    } else {
+                    let mut total = 0;
+                    for q_root in quarantine_roots(&engine, root) {
+                        let entries = engine.quarantine.list_entries(&q_root)?;
+                        if entries.is_empty() {
+                            continue;
+                        }
+                        total += entries.len();
                         println!("Quarantined items in {}:", q_root.display());
                         for e in entries {
                             println!(
@@ -346,13 +380,17 @@ fn main() -> Result<()> {
                             );
                         }
                     }
+                    if total == 0 {
+                        println!("Quarantine is empty.");
+                    }
                 }
                 QuarantineCmd::Move {
                     path,
                     reason,
                     apply,
                 } => {
-                    let abs = std::fs::canonicalize(&path)
+                    let abs = std::path::absolute(&path)?;
+                    std::fs::symlink_metadata(&abs)
                         .with_context(|| format!("Path does not exist: {}", path.display()))?;
                     if let Some(protected) = engine.guard.check_protected(&abs) {
                         anyhow::bail!("SafetyGuard refused {}: {:?}", abs.display(), protected);
@@ -366,16 +404,17 @@ fn main() -> Result<()> {
                         );
                         return Ok(());
                     }
+                    let (size_bytes, file_count, last_touched) = measure_dir_safe(&abs);
                     let cand = CleanupCandidate {
                         id: "cli-manual".into(),
                         path: abs,
-                        size_bytes: std::fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0),
-                        file_count: 1,
+                        size_bytes,
+                        file_count,
                         layer: scour_core::types::DetectionLayer::KnownRule,
                         confidence: Confidence::ReviewRequired,
                         category: "manual".into(),
                         reason,
-                        last_touched: None,
+                        last_touched,
                         is_cloud_synced: false,
                         video_deep_scan_eligible: false,
                         default_selected: false,
@@ -389,7 +428,10 @@ fn main() -> Result<()> {
                     );
                 }
                 QuarantineCmd::Restore { id, root } => {
-                    let q_root = root.unwrap_or_else(|| engine.quarantine_root_for(std::path::Path::new(".")));
+                    let q_root = match root {
+                        Some(root) => root,
+                        None => engine.quarantine.find_root_of(&id)?,
+                    };
                     let restored = engine.quarantine.restore_entry(&q_root, &id)?;
                     println!("Restored to {}", restored.display());
                 }
@@ -398,22 +440,34 @@ fn main() -> Result<()> {
                     root,
                     yes,
                 } => {
-                    let q_root = root.unwrap_or_else(|| engine.quarantine_root_for(std::path::Path::new(".")));
+                    let roots = quarantine_roots(&engine, root);
                     if !yes {
                         println!(
-                            "[DRY-RUN] Pass --yes to permanently purge entries older than {} day(s) in {}.",
+                            "[DRY-RUN] Pass --yes to permanently purge entries older than {} day(s) in: {}",
                             older_than_days,
-                            q_root.display()
+                            roots
+                                .iter()
+                                .map(|r| r.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         );
                         return Ok(());
                     }
-                    let mgr = QuarantineManager::with_root(q_root.clone());
-                    let (count, freed) = mgr.purge_older_than(&q_root, older_than_days)?;
-                    println!(
-                        "Permanently purged {} item(s), reclaimed {}.",
-                        count,
-                        format_bytes(freed)
-                    );
+                    let mut problems = Vec::new();
+                    for q_root in roots {
+                        match engine.quarantine.purge_older_than(&q_root, older_than_days) {
+                            Ok((count, freed)) => println!(
+                                "{}: permanently purged {} item(s), reclaimed {}.",
+                                q_root.display(),
+                                count,
+                                format_bytes(freed)
+                            ),
+                            Err(err) => problems.push(format!("{}: {err:#}", q_root.display())),
+                        }
+                    }
+                    if !problems.is_empty() {
+                        anyhow::bail!(problems.join("\n"));
+                    }
                 }
             }
         }
@@ -423,7 +477,9 @@ fn main() -> Result<()> {
                 let saved = secrets::save_api_key(&api_key)?;
                 println!("Saved BYOK API key securely to {}", saved.display());
             }
-            KeyCmd::Status => match secrets::load_api_key() {
+            KeyCmd::Status => match secrets::load_api_key(AiProvider::Gemini)
+                .or_else(|| secrets::load_api_key(AiProvider::OpenAiCompatible))
+            {
                 Some(_) => println!("BYOK API key is configured."),
                 None => println!("No BYOK API key configured (set SCOUR_API_KEY or run `scour key set <KEY>`)."),
             },
@@ -451,6 +507,24 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn absolute_all(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    paths
+        .into_iter()
+        .map(|p| std::path::absolute(&p).with_context(|| format!("Invalid path {}", p.display())))
+        .collect()
+}
+
+/// Folders saved in the app's settings plus the ones given with `--exclude`.
+fn all_exclusions(from_args: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut all = config::load_exclusions()?;
+    all.extend(absolute_all(from_args)?);
+    Ok(all)
+}
+
+fn quarantine_roots(engine: &ScourEngine, root: Option<PathBuf>) -> Vec<PathBuf> {
+    root.map_or_else(|| engine.quarantine.existing_roots(), |r| vec![r])
 }
 
 fn print_candidates(candidates: &[CleanupCandidate]) {

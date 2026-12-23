@@ -714,20 +714,22 @@ ApplicationWindow {
                         rowSpacing: 12
                         Layout.maximumWidth: 680
 
-                        Text { text: "Provider (gemini / openai / ollama):"; color: "#cbd5e1" }
-                        TextField {
+                        Text { text: "Provider:"; color: "#cbd5e1" }
+                        ComboBox {
                             Layout.fillWidth: true
-                            text: scour.aiProvider
-                            onTextChanged: scour.aiProvider = text
-                            color: "#f8fafc"
-                            background: Rectangle { radius: 6; color: "#1e2433"; border.color: "#334155" }
+                            model: ["gemini", "openai", "ollama"]
+                            currentIndex: Math.max(0, model.indexOf(scour.aiProvider))
+                            onActivated: scour.selectProvider(currentText)
                         }
 
                         Text { text: "Model:"; color: "#cbd5e1" }
                         TextField {
                             Layout.fillWidth: true
                             text: scour.aiModel
-                            onTextChanged: scour.aiModel = text
+                            onTextEdited: {
+                                scour.aiModel = text
+                                scour.refreshVideoCost()
+                            }
                             color: "#f8fafc"
                             background: Rectangle { radius: 6; color: "#1e2433"; border.color: "#334155" }
                         }
@@ -737,7 +739,10 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             text: scour.aiBaseUrl
                             placeholderText: "Optional (e.g. http://localhost:11434/v1)"
-                            onTextChanged: scour.aiBaseUrl = text
+                            onTextEdited: {
+                                scour.aiBaseUrl = text
+                                scour.refreshVideoCost()
+                            }
                             color: "#f8fafc"
                             background: Rectangle { radius: 6; color: "#1e2433"; border.color: "#334155" }
                         }
@@ -772,6 +777,31 @@ ApplicationWindow {
                             to: 200
                             value: scour.maxApiCalls
                             onValueModified: scour.maxApiCalls = value
+                        }
+
+                        Text {
+                            text: "Never scan or send to AI\n(one full folder path per line):"
+                            color: "#cbd5e1"
+                            Layout.alignment: Qt.AlignTop
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            ScrollView {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 90
+                                TextArea {
+                                    id: excludedField
+                                    text: scour.excludedFolders
+                                    placeholderText: "D:\\Family\nD:\\Work\\Clients"
+                                    color: "#f8fafc"
+                                    background: Rectangle { radius: 6; color: "#1e2433"; border.color: "#334155" }
+                                }
+                            }
+                            Button {
+                                text: "Save"
+                                Layout.alignment: Qt.AlignTop
+                                onClicked: scour.saveExcludedFolders(excludedField.text)
+                            }
                         }
                     }
 

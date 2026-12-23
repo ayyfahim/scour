@@ -1,5 +1,6 @@
 //! Layer 1: Deterministic, community-editable TOML cache rules.
 
+use crate::fingerprints::dir_contains_precious_markers;
 use crate::safety::{is_cache_owner_idle, SafetyGuard};
 use crate::scanner::effective_touch_time;
 use crate::types::{CleanupCandidate, Confidence, DetectionLayer};
@@ -30,6 +31,9 @@ pub struct CacheRule {
     pub lockfile_relative: Option<String>,
     #[serde(default)]
     pub min_age_days: i64,
+    /// Evaluate each item directly inside `%TEMP%` instead of the folder as a whole.
+    #[serde(default)]
+    pub children_only: bool,
     #[serde(default)]
     pub default_selected: bool,
     #[serde(default = "default_risk")]
@@ -68,13 +72,21 @@ pub fn evaluate_rules(
             matched_paths.extend(expand_env_and_wildcards(pattern));
         }
 
+        if rule.children_only {
+            matched_paths = matched_paths
+                .iter()
+                .filter(|p| guard.is_user_temp_root(p))
+                .flat_map(|p| temp_children(p))
+                .collect();
+        }
+
         for target in matched_paths {
             if !target.exists() {
                 continue;
             }
             if guard.check_protected(&target).is_some()
                 || guard.check_appdata_guard(&target).is_some()
-                || guard.check_precious_vault(&target).is_some()
+                || guard.check_subtree(&target, &[]).is_some()
             {
                 continue;
             }
@@ -125,6 +137,20 @@ pub fn evaluate_rules(
     }
 
     candidates
+}
+
+/// Items directly inside Temp that may be offered. Links are ignored, and so is anything holding a
+/// Git repository or keys, because people do park real work in Temp.
+fn temp_children(temp: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(temp) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
+        .map(|e| e.path())
+        .filter(|p| !p.is_dir() || !dir_contains_precious_markers(p))
+        .collect()
 }
 
 /// Expand Windows `%VAR%` environment placeholders and bounded single-level `*` wildcards.
@@ -203,7 +229,7 @@ fn expand_windows_env_vars(input: &str) -> String {
     out
 }
 
-fn measure_dir_safe(path: &Path) -> (u64, u64, Option<chrono::DateTime<Utc>>) {
+pub fn measure_dir_safe(path: &Path) -> (u64, u64, Option<chrono::DateTime<Utc>>) {
     if path.is_file() {
         if let Ok(meta) = fs::symlink_metadata(path) {
             return (meta.len(), 1, effective_touch_time(&meta));
@@ -240,5 +266,68 @@ mod tests {
         assert!(rules.len() >= 10);
         assert!(rules.iter().any(|r| r.id == "chromium-browsers-cache"));
         assert!(rules.iter().any(|r| r.id == "gpu-shader-caches"));
+        assert!(rules
+            .iter()
+            .any(|r| r.id == "windows-user-temp" && r.children_only));
+    }
+
+    fn rule(path: &Path, children_only: bool) -> CacheRule {
+        CacheRule {
+            id: "test".into(),
+            name: "Test".into(),
+            category: "system".into(),
+            paths: vec![path.to_string_lossy().to_string()],
+            processes: Vec::new(),
+            lockfile_relative: None,
+            min_age_days: 0,
+            children_only,
+            default_selected: true,
+            risk: "safe".into(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn temp_rule_offers_old_items_but_never_temp_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let temp = tmp.path().join("AppData").join("Local").join("Temp");
+        for dir in ["installer", "browser_profile", "my_repo/.git"] {
+            fs::create_dir_all(temp.join(dir)).unwrap();
+        }
+        // A leftover installer is full of .exe/.dll files and must still be offered.
+        fs::write(temp.join("installer").join("setup.exe"), vec![0u8; 4096]).unwrap();
+        fs::write(temp.join("installer").join("helper.dll"), vec![0u8; 4096]).unwrap();
+        fs::write(temp.join("dump.db"), vec![0u8; 4096]).unwrap();
+        fs::write(temp.join("browser_profile").join("Cookies"), vec![0u8; 4096]).unwrap();
+        fs::write(temp.join("my_repo").join("main.rs"), vec![0u8; 4096]).unwrap();
+
+        let guard = SafetyGuard::default().with_user_temp(&temp);
+        let found: Vec<PathBuf> = evaluate_rules(&[rule(&temp, true)], &guard, 1024)
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+
+        assert!(found.contains(&temp.join("installer")), "{found:?}");
+        assert!(found.contains(&temp.join("dump.db")), "{found:?}");
+        assert_eq!(found.len(), 2, "{found:?}");
+
+        // The same folder contents outside Temp stay protected.
+        let other = tmp.path().join("AppData").join("Local").join("SomeApp");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("app.exe"), vec![0u8; 4096]).unwrap();
+        assert!(evaluate_rules(&[rule(&other, false)], &guard, 1024).is_empty());
+    }
+
+    #[test]
+    fn firefox_cache_rule_finds_the_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp
+            .path()
+            .join("AppData/Local/Mozilla/Firefox/Profiles/ab12.default/cache2");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("index"), vec![0u8; 4096]).unwrap();
+        let guard = SafetyGuard::default();
+        let found = evaluate_rules(&[rule(&cache, false)], &guard, 1024);
+        assert_eq!(found.len(), 1);
     }
 }

@@ -468,7 +468,7 @@ fn chromium_parent_unlocked(cache_dir: &Path) -> bool {
     true
 }
 
-fn dir_contains_precious_markers(dir: &Path) -> bool {
+pub(crate) fn dir_contains_precious_markers(dir: &Path) -> bool {
     // Fast bounded check for `.git`, `.env`, keys, or SQLite DBs inside a cache candidate.
     for entry in WalkDir::new(dir)
         .max_depth(3)

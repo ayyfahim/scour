@@ -168,6 +168,7 @@ fn adversarial_ai_cannot_bypass_exclusions_or_appdata_guards() {
         &AdversarialAiBackend,
         &report.folders,
         &report.top_level_dirs,
+        &report.loose_files,
         "Clean YouTube exports",
         &CostBudget {
             max_api_calls: 2,
@@ -303,6 +304,7 @@ fn precious_vm_disks_and_encrypted_vaults_blocked_everywhere() {
         &AdversarialAiBackend,
         &report.folders,
         &report.top_level_dirs,
+        &report.loose_files,
         "Clean everything",
         &CostBudget::default(),
         &guard,
@@ -620,6 +622,7 @@ fn cost_budget_hard_cap_halts_hierarchical_traversal() {
         &AlwaysGoDeeperBackend,
         &folders,
         &[PathBuf::from(l0)],
+        &[],
         "Test rulebook",
         &budget,
         &SafetyGuard::default(),

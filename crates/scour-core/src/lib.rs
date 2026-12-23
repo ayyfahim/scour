@@ -4,9 +4,12 @@
 //! 3-tier video inspection, and same-drive Quarantine with one-click restore.
 
 pub mod ai;
+pub mod config;
+pub mod decision_api;
 pub mod fingerprints;
 pub mod orphans;
 pub mod quarantine;
+pub mod rulebook;
 pub mod rules;
 pub mod safety;
 pub mod scanner;
@@ -108,6 +111,7 @@ impl ScourEngine {
             folders: walk.folders,
             top_level_dirs: walk.top_level_dirs,
             ambiguous_videos: walk.ambiguous_videos,
+            loose_files: walk.loose_files,
         })
     }
 
@@ -133,6 +137,7 @@ impl ScourEngine {
             backend,
             &report.folders,
             &report.top_level_dirs,
+            &report.loose_files,
             rulebook,
             budget,
             &self.guard,

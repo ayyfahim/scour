@@ -7,7 +7,9 @@ id = "windows-user-temp"
 name = "Windows User Temp"
 category = "system"
 paths = ["%TEMP%"]
-min_age_days = 1
+# Judge every item inside Temp on its own age; the Temp folder itself is never moved.
+children_only = true
+min_age_days = 7
 default_selected = true
 risk = "safe"
 description = "Temporary files created by Windows apps and installers."
