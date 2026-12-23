@@ -7,6 +7,7 @@ pub mod ai;
 pub mod config;
 pub mod decision_api;
 pub mod fingerprints;
+pub mod frames;
 pub mod orphans;
 pub mod quarantine;
 pub mod rulebook;
@@ -20,9 +21,9 @@ pub mod video;
 use crate::ai::{AiBackend, AiConfig, AiTriageResult, HttpAiBackend};
 use crate::quarantine::{QuarantineEntry, QuarantineManager};
 use crate::safety::SafetyGuard;
-use crate::types::{CleanupCandidate, ScanConfig, ScanReport};
+use crate::types::{CleanupCandidate, Confidence, ScanConfig, ScanReport};
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// High-level orchestrator used by both `scour-cli` and `scour-ui` (QML/cxx-qt).
@@ -102,6 +103,12 @@ impl ScourEngine {
             }
         }
 
+        drop_covered_candidates(&mut candidates);
+        let cloud_roots = scanner::detect_cloud_sync_roots();
+        for cand in &mut candidates {
+            cand.is_cloud_synced |= cloud_roots.iter().any(|r| cand.path.starts_with(r));
+        }
+
         // Sort largest reclaimable candidates first
         candidates.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
 
@@ -159,6 +166,21 @@ impl ScourEngine {
     pub fn quarantine_root_for(&self, sample_path: &Path) -> PathBuf {
         self.quarantine.quarantine_root_for(sample_path)
     }
+}
+
+/// Drop items that sit inside another item of the same confidence (such as `Code Cache\js` inside
+/// `Code Cache`), so their size is not counted twice.
+fn drop_covered_candidates(candidates: &mut Vec<CleanupCandidate>) {
+    let known: HashMap<PathBuf, Confidence> = candidates
+        .iter()
+        .map(|c| (c.path.clone(), c.confidence))
+        .collect();
+    candidates.retain(|c| {
+        !c.path
+            .ancestors()
+            .skip(1)
+            .any(|a| known.get(a) == Some(&c.confidence))
+    });
 }
 
 fn default_appdata_roots() -> Vec<PathBuf> {

@@ -1,29 +1,36 @@
 //! 3-Tier Video Inspection Pipeline (never uploads multi-GB raw video files to cloud APIs).
 //!
 //! - **Tier 1 (Free, <2 ms, pure Rust):** Parses MP4/MOV ISO-BMFF container metadata (`moov`/`udta`/
-//!   `meta`/`ilst`) while skipping `mdat` completely. Extracts editor encoder tags (`Lavf`,
+//!   `meta`/`ilst`) and MKV/WebM headers while skipping the picture data completely, including
+//!   the video's length and picture size. Extracts editor encoder tags (`Lavf`,
 //!   `Adobe Premiere`, `DaVinci Resolve`, `CapCut`, `OBS`) vs smartphone/camera maker tags
 //!   (`Apple`, `Samsung`, `Sony`, `Canon`) to classify ~80% of videos for $0.
-//! - **Tier 2 (~0.3 s, ~50 KB JPEG):** Fast keyframe seeking (`-ss` before `-i`) via `ffmpeg`
-//!   extracts 6 frames (10%..95%) and tiles them locally into one 768x512 2x3 JPEG contact sheet
-//!   (~258 tokens in Gemini Flash — ~1,000x cheaper than uploading video).
+//! - **Tier 2 (~0.3 s, ~50 KB JPEG):** Grabs 6 frames (10%..92%) and tiles them locally into one
+//!   768x512 2x3 JPEG contact sheet. See `frames.rs` (ffmpeg, or the decoder built into Windows).
 //! - **Tier 3 (Explicit Opt-In):** Estimates exact API cost before running visual inspection so
 //!   the user approves every spend on their BYOK key.
 
+use crate::frames;
 use crate::types::FileClue;
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Result of Tier 1 pure-Rust container header metadata inspection.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct VideoContainerMeta {
     pub encoder: Option<String>,
     pub camera_maker: Option<String>,
     pub has_gps_tag: bool,
+    pub duration_secs: Option<f64>,
+    /// Width and height as shown on screen (a phone video held upright is taller than wide).
+    pub dimensions: Option<(u32, u32)>,
 }
+
+/// Most header bytes ever read from one end of a metadata block.
+const MAX_HEADER_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Known video editing / export tool signatures inside MP4/MOV metadata atoms.
 const KNOWN_EDITORS: &[(&str, &str)] = &[
@@ -62,12 +69,21 @@ const KNOWN_CAMERA_MAKERS: &[(&str, &str)] = &[
     ("dji_", "DJI"),
 ];
 
-/// Tier 1: Pure-Rust MP4/MOV box walker. Skips `mdat` media payloads completely so inspecting
+/// Tier 1: Pure-Rust MP4/MOV box walker (MKV/WebM headers are handled too). Skips `mdat` media payloads completely so inspecting
 /// a 10 GB 4K file reads only a few kilobytes of container headers in <2 milliseconds.
 pub fn probe_container_metadata(path: &Path) -> Result<VideoContainerMeta> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut meta = VideoContainerMeta::default();
+
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_ok() && magic == EBML_MAGIC {
+        file.seek(SeekFrom::Start(0))?;
+        let mut head = Vec::new();
+        file.take(MAX_HEADER_BYTES).read_to_end(&mut head)?;
+        parse_matroska(&head, 0, &mut meta);
+        return Ok(meta);
+    }
 
     // Walk top-level ISO BMFF boxes (limit iterations for safety against malformed files).
     let mut offset: u64 = 0;
@@ -101,11 +117,24 @@ pub fn probe_container_metadata(path: &Path) -> Result<VideoContainerMeta> {
 
         // Skip `mdat` (gigabytes of raw video frames) completely!
         if box_type == b"moov" || box_type == b"udta" || box_type == b"meta" {
-            // Cap metadata buffer read to 2 MB so giant corrupted boxes cannot exhaust RAM.
-            let payload_len = (box_size - header_len).min(2 * 1024 * 1024) as usize;
-            let mut buf = vec![0u8; payload_len];
+            // Cap the read so giant corrupted boxes cannot exhaust RAM.
+            let payload_len = (box_size - header_len).min(file_len - offset - header_len);
+            let mut buf = vec![0u8; payload_len.min(MAX_HEADER_BYTES) as usize];
             if file.read_exact(&mut buf).is_ok() {
                 extract_metadata_clues_from_bytes(&buf, &mut meta);
+                if box_type == b"moov" {
+                    parse_moov(&buf, &mut meta);
+                }
+            }
+            // Long videos have a big `moov`, and the editor and camera tags sit at its end.
+            let unread = payload_len - buf.len() as u64;
+            if unread > 0 {
+                let tail = unread.min(MAX_HEADER_BYTES);
+                file.seek(SeekFrom::Start(offset + header_len + payload_len - tail))?;
+                buf.resize(tail as usize, 0);
+                if file.read_exact(&mut buf).is_ok() {
+                    extract_metadata_clues_from_bytes(&buf, &mut meta);
+                }
             }
         }
 
@@ -116,6 +145,119 @@ pub fn probe_container_metadata(path: &Path) -> Result<VideoContainerMeta> {
     }
 
     Ok(meta)
+}
+
+/// Child boxes of an MP4 box, as (type, payload). Stops at the first malformed one.
+fn child_boxes(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let size = be_uint(data.get(..4)?) as usize;
+        let kind = data.get(4..8)?;
+        let payload = data.get(8..size.min(data.len()))?;
+        data = &data[size.min(data.len())..];
+        Some((kind, payload))
+    })
+}
+
+fn be_uint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0, |acc, b| (acc << 8) | u64::from(*b))
+}
+
+/// Read the length (`mvhd`) and picture size (`tkhd`) from a `moov` payload.
+fn parse_moov(moov: &[u8], out: &mut VideoContainerMeta) {
+    for (kind, body) in child_boxes(moov) {
+        // Version 1 stores times as 64-bit numbers, which shifts everything after them.
+        let long = body.first() == Some(&1);
+        if kind == b"mvhd" {
+            let (scale, length) = if long { (20..24, 24..32) } else { (12..16, 16..20) };
+            if let (Some(scale), Some(length)) = (body.get(scale), body.get(length)) {
+                let unknown = length.iter().all(|b| *b == 0xFF);
+                let scale = be_uint(scale) as f64;
+                if scale > 0.0 && !unknown {
+                    out.duration_secs = Some(be_uint(length) as f64 / scale);
+                }
+            }
+        } else if kind == b"trak" {
+            for (kind, body) in child_boxes(body) {
+                let long = body.first() == Some(&1);
+                let size_at = if long { 88 } else { 76 };
+                if kind != b"tkhd" || body.len() < size_at + 8 {
+                    continue;
+                }
+                // 16.16 fixed point; the first entry of the matrix is 0 when turned sideways.
+                let width = be_uint(&body[size_at..size_at + 2]) as u32;
+                let height = be_uint(&body[size_at + 4..size_at + 6]) as u32;
+                let sideways = be_uint(&body[size_at - 36..size_at - 32]) == 0;
+                keep_largest(out, if sideways { (height, width) } else { (width, height) });
+            }
+        }
+    }
+}
+
+fn keep_largest(out: &mut VideoContainerMeta, (w, h): (u32, u32)) {
+    let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    if area((w, h)) > out.dimensions.map_or(0, area) {
+        out.dimensions = Some((w, h));
+    }
+}
+
+const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
+
+/// Read length, picture size and writing app from the start of an MKV/WebM file.
+fn parse_matroska(mut data: &[u8], depth: usize, out: &mut VideoContainerMeta) {
+    let mut scale_ns = 1_000_000.0;
+    let mut length = None;
+    let mut size = (0, 0);
+
+    while let Some((id, body, rest)) = next_ebml(data) {
+        data = rest;
+        match id {
+            // Segment, Tracks, TrackEntry, Video, Info
+            0x1853_8067 | 0x1654_AE6B | 0xAE | 0xE0 | 0x1549_A966 if depth < 5 => {
+                parse_matroska(body, depth + 1, out);
+            }
+            0x1F43_B675 => break, // first Cluster: picture data starts here
+            0x2A_D7B1 => scale_ns = be_uint(body) as f64,
+            0x4489 if body.len() == 4 => {
+                length = Some(f64::from(f32::from_bits(be_uint(body) as u32)));
+            }
+            0x4489 if body.len() == 8 => length = Some(f64::from_bits(be_uint(body))),
+            0x4D80 | 0x5741 => extract_metadata_clues_from_bytes(body, out),
+            0xB0 => size.0 = be_uint(body) as u32,
+            0xBA => size.1 = be_uint(body) as u32,
+            _ => {}
+        }
+    }
+
+    if let Some(secs) = length.map(|l| l * scale_ns / 1e9) {
+        if secs.is_finite() && secs > 0.0 {
+            out.duration_secs = Some(secs);
+        }
+    }
+    keep_largest(out, size);
+}
+
+/// Split off the next EBML element as (id, payload, rest). The payload is cut at the end of `data`.
+fn next_ebml(data: &[u8]) -> Option<(u32, &[u8], &[u8])> {
+    let id_len = data.first()?.leading_zeros() as usize + 1;
+    if id_len > 4 {
+        return None;
+    }
+    let id = be_uint(data.get(..id_len)?) as u32;
+    let data = &data[id_len..];
+    let size_len = data.first()?.leading_zeros() as usize + 1;
+    if size_len > 8 {
+        return None;
+    }
+    let mask = (1u64 << (7 * size_len)) - 1;
+    let size = be_uint(data.get(..size_len)?) & mask;
+    let data = &data[size_len..];
+    // All ones means "unknown size": everything up to the end belongs to it.
+    let end = if size == mask {
+        data.len()
+    } else {
+        usize::try_from(size).unwrap_or(usize::MAX).min(data.len())
+    };
+    Some((id, &data[..end], &data[end..]))
 }
 
 fn extract_metadata_clues_from_bytes(data: &[u8], out: &mut VideoContainerMeta) {
@@ -189,76 +331,26 @@ pub fn looks_like_ambiguous_video(clue: &FileClue, neighbor_clues: &[String]) ->
     looks_generic_name || clue.video_camera_maker.is_some()
 }
 
-/// Tier 2: Build a compact 768x512 2x3 JPEG contact sheet (~50 KB) locally using fast keyframe
-/// seeking (`-ss` before `-i`), never decoding or uploading the full video.
+/// Tier 2: write a compact 768x512 2x3 JPEG contact sheet (~50 KB), made locally.
 pub fn generate_contact_sheet(video_path: &Path, output_jpeg: &Path) -> Result<PathBuf> {
-    let Some(ffmpeg_bin) = find_ffmpeg_binary() else {
-        bail!(
-            "ffmpeg not found on PATH or standard install directories. Install ffmpeg (e.g. `winget install Gyan.FFmpeg`) to generate 2x3 video contact sheets."
-        );
-    };
-
-    let duration_secs = probe_duration_secs(video_path).unwrap_or(60.0).max(5.0);
-    let fractions = [0.10, 0.25, 0.45, 0.65, 0.80, 0.92];
-
-    let temp_dir = std::env::temp_dir().join(format!("scour_sheet_{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&temp_dir)?;
-
-    let mut frame_paths = Vec::with_capacity(6);
-    for (idx, frac) in fractions.iter().enumerate() {
-        let ts = duration_secs * frac;
-        let frame_out = temp_dir.join(format!("f_{idx}.jpg"));
-        // Placing `-ss` BEFORE `-i` performs fast keyframe-only input seeking (~50 ms even on 4 GB files!).
-        let status = Command::new(&ffmpeg_bin)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                &format!("{ts:.2}"),
-                "-i",
-            ])
-            .arg(video_path)
-            .args([
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=256:256:force_original_aspect_ratio=decrease,pad=256:256:(ow-iw)/2:(oh-ih)/2",
-                "-q:v",
-                "5",
-                "-y",
-            ])
-            .arg(&frame_out)
-            .status()
-            .context("Failed to execute ffmpeg frame seek")?;
-
-        if status.success() && frame_out.exists() {
-            frame_paths.push(frame_out);
-        }
-    }
-
-    if frame_paths.is_empty() {
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        bail!("Could not extract any preview frames from {:?}", video_path);
-    }
-
-    // Stitch extracted frames into a single 3x2 grid JPEG (~768x512, ~40-60 KB).
-    let pattern = temp_dir.join("f_%d.jpg");
-    let status = Command::new(&ffmpeg_bin)
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
-        .arg(&pattern)
-        .args(["-vf", "tile=3x2", "-q:v", "6", "-y"])
-        .arg(output_jpeg)
-        .status()
-        .context("Failed to stitch 2x3 contact sheet via ffmpeg")?;
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
-
-    if !status.success() || !output_jpeg.exists() {
-        bail!("ffmpeg failed to produce contact sheet JPEG");
-    }
-
+    let duration = probe_container_metadata(video_path)
+        .ok()
+        .and_then(|m| m.duration_secs);
+    std::fs::write(output_jpeg, frames::contact_sheet_jpeg(video_path, duration)?)?;
     Ok(output_jpeg.to_path_buf())
+}
+
+/// A command that never flashes a console window over the desktop app.
+pub(crate) fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 /// Locate the `ffmpeg` binary on `PATH` or common Windows install locations (WinGet, Chocolatey, `C:\ffmpeg\bin`).
@@ -271,12 +363,8 @@ pub fn find_ffprobe_binary() -> Option<PathBuf> {
     find_media_tool("ffprobe")
 }
 
-pub fn is_ffmpeg_available() -> bool {
-    find_ffmpeg_binary().is_some()
-}
-
 fn find_media_tool(base_name: &str) -> Option<PathBuf> {
-    if Command::new(base_name)
+    if quiet_command(base_name)
         .arg("-version")
         .output()
         .map(|o| o.status.success())
@@ -340,9 +428,9 @@ fn find_media_tool(base_name: &str) -> Option<PathBuf> {
     direct_candidates.into_iter().find(|c| c.is_file())
 }
 
-fn probe_duration_secs(video_path: &Path) -> Option<f64> {
+pub(crate) fn ffprobe_duration_secs(video_path: &Path) -> Option<f64> {
     let ffprobe_bin = find_ffprobe_binary()?;
-    let out = Command::new(ffprobe_bin)
+    let out = quiet_command(ffprobe_bin)
         .args([
             "-v",
             "error",
@@ -387,6 +475,76 @@ mod tests {
         bytes.extend_from_slice(metadata_payload);
 
         fs::write(path, bytes).unwrap();
+    }
+
+    fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn mp4_length_and_upright_phone_size_are_read() {
+        let mut mvhd = vec![0u8; 100];
+        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&90_500u32.to_be_bytes());
+        let mut tkhd = vec![0u8; 84]; // matrix stays zero: turned sideways
+        tkhd[76..78].copy_from_slice(&1920u16.to_be_bytes());
+        tkhd[80..82].copy_from_slice(&1080u16.to_be_bytes());
+        let moov = [
+            mp4_box(b"mvhd", &mvhd),
+            mp4_box(b"trak", &mp4_box(b"tkhd", &tkhd)),
+        ]
+        .concat();
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("a.mp4");
+        write_synthetic_mp4(&file, &moov);
+        let meta = probe_container_metadata(&file).unwrap();
+        assert_eq!(meta.duration_secs, Some(90.5));
+        assert_eq!(meta.dimensions, Some((1080, 1920)));
+    }
+
+    #[test]
+    fn editor_tag_at_the_end_of_a_huge_header_is_found() {
+        let mut payload = vec![0u8; 5 * 1024 * 1024];
+        payload.extend_from_slice(b"Lavf60.16.100");
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("long.mp4");
+        write_synthetic_mp4(&file, &payload);
+        assert!(probe_container_metadata(&file).unwrap().encoder.is_some());
+    }
+
+    #[test]
+    fn broken_headers_never_crash() {
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("x.mkv");
+        let good = [&EBML_MAGIC[..], &[0x80, 0x18, 0x53, 0x80, 0x67, 0xFF, 0x15, 0x49]].concat();
+        for len in 0..good.len() {
+            fs::write(&file, &good[..len]).unwrap();
+            let _ = probe_container_metadata(&file);
+        }
+        for size in [0u32, 1, 7, 8, 9, u32::MAX] {
+            let inner = [&size.to_be_bytes()[..], b"trak", &[1, 2, 3]].concat();
+            write_synthetic_mp4(&file, &inner);
+            let _ = probe_container_metadata(&file);
+        }
+    }
+
+    /// Real clips made by ffmpeg (two seconds, 160x120).
+    #[test]
+    fn real_clips_give_length_size_and_a_contact_sheet() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for name in ["clip.mp4", "clip.mkv"] {
+            let meta = probe_container_metadata(&fixtures.join(name)).unwrap();
+            assert_eq!(meta.dimensions, Some((160, 120)), "{name}");
+            assert!((meta.duration_secs.unwrap() - 2.0).abs() < 0.2, "{name}");
+            assert!(meta.encoder.is_some(), "{name}");
+        }
+        if cfg!(windows) || find_ffmpeg_binary().is_some() {
+            let sheet = frames::contact_sheet_jpeg(&fixtures.join("clip.mp4"), None).unwrap();
+            assert!(sheet.starts_with(&[0xFF, 0xD8]) && sheet.len() > 3_000);
+        }
     }
 
     #[test]

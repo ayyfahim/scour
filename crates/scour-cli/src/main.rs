@@ -5,7 +5,7 @@ use scour_core::ai::{
     DEFAULT_GEMINI_MODEL, DEFAULT_OLLAMA_MODEL, DEFAULT_OPENAI_MODEL,
 };
 use scour_core::config;
-use scour_core::rules::measure_dir_safe;
+use scour_core::scanner::measure_tree;
 use scour_core::secrets;
 use scour_core::types::{format_bytes, CleanupCandidate, Confidence, CostBudget, ScanConfig};
 use scour_core::video;
@@ -404,7 +404,7 @@ fn main() -> Result<()> {
                         );
                         return Ok(());
                     }
-                    let (size_bytes, file_count, last_touched) = measure_dir_safe(&abs);
+                    let (size_bytes, file_count, last_touched) = measure_tree(&abs);
                     let cand = CleanupCandidate {
                         id: "cli-manual".into(),
                         path: abs,

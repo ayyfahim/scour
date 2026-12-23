@@ -12,7 +12,7 @@
 //!    `.venv`, Unity `Library`, Unreal `Intermediate`/`DerivedDataCache`).
 
 use crate::safety::{is_lockfile_free, SafetyGuard};
-use crate::scanner::effective_touch_time;
+use crate::scanner::{effective_touch_time, measure_tree};
 use crate::types::{CleanupCandidate, Confidence, DetectionLayer};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
@@ -63,7 +63,7 @@ pub fn detect_structural_caches(
         // 1. Chromium / Electron / WebView2 Blockfile or SimpleCache (byte-verified!)
         if let Some(kind) = detect_chromium_cache(dir) {
             if guard.check_appdata_guard(dir).is_none() && chromium_parent_unlocked(dir) {
-                let (size, count, touched) = measure_dir(dir);
+                let (size, count, touched) = measure_tree(dir);
                 if size >= min_candidate_bytes {
                     claimed_roots.insert(dir.clone());
                     candidates.push(CleanupCandidate {
@@ -101,7 +101,7 @@ pub fn detect_structural_caches(
             && guard.check_appdata_guard(dir).is_none()
             && !dir_contains_precious_markers(dir)
         {
-            let (size, count, touched) = measure_dir(dir);
+            let (size, count, touched) = measure_tree(dir);
             if size >= min_candidate_bytes {
                 claimed_roots.insert(dir.clone());
                 let age_days = touched.map(|dt| (now - dt).num_days().max(0));
@@ -426,7 +426,7 @@ fn detect_anchored_dev_artifact(
         return None;
     }
 
-    let (size, count, touched) = measure_dir(dir);
+    let (size, count, touched) = measure_tree(dir);
     if size < min_candidate_bytes {
         return None;
     }
@@ -519,24 +519,6 @@ fn read_u64_le(path: &Path) -> Option<u64> {
     let mut buf = [0u8; 8];
     f.read_exact(&mut buf).ok()?;
     Some(u64::from_le_bytes(buf))
-}
-
-fn measure_dir(dir: &Path) -> (u64, u64, Option<DateTime<Utc>>) {
-    let mut total = 0u64;
-    let mut count = 0u64;
-    let mut newest: Option<DateTime<Utc>> = None;
-    for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
-        if entry.file_type().is_file() {
-            if let Ok(meta) = entry.metadata() {
-                total = total.saturating_add(meta.len());
-                count += 1;
-                if let Some(t) = effective_touch_time(&meta) {
-                    newest = Some(newest.map_or(t, |cur| cur.max(t)));
-                }
-            }
-        }
-    }
-    (total, count, newest)
 }
 
 #[cfg(test)]

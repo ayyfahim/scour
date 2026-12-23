@@ -6,7 +6,7 @@
 //! - Moving a folder to `D:\_ScourQuarantine\<uuid>\...` on the same NTFS volume is an instant O(1)
 //!   metadata rename (0 bytes copied), supports arbitrary sizes, and restores in one click.
 
-use crate::safety::SafetyGuard;
+use crate::safety::{is_at_or_below_path, SafetyGuard};
 use crate::types::{CleanupCandidate, DetectionLayer};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -310,27 +310,44 @@ impl QuarantineManager {
     }
 }
 
-/// Dehydrate a locally-cached OneDrive file (Windows Files On-Demand) to reclaim local SSD space
-/// without deleting the file from OneDrive cloud.
-pub fn dehydrate_onedrive_file(path: &Path) -> Result<()> {
+/// Turn a locally stored OneDrive file or folder back into "online-only" (Files On-Demand). The
+/// cloud copy stays, and OneDrive keeps anything that is not uploaded yet.
+pub fn free_onedrive_space(path: &Path, guard: &SafetyGuard) -> Result<()> {
+    if !is_under_onedrive(path) {
+        bail!("{} is not inside a OneDrive folder", path.display());
+    }
+    if let Some(reason) = guard
+        .check_protected(path)
+        .or_else(|| guard.check_subtree(path, &[]))
+    {
+        bail!("Refused to change protected path {path:?}: {reason:?}");
+    }
     #[cfg(windows)]
     {
-        let status = std::process::Command::new("attrib")
-            .arg("+U")
-            .arg("-P")
-            .arg(path)
-            .status()
-            .context("Failed to invoke Windows attrib command")?;
-        if !status.success() {
-            bail!("attrib +U -P failed with exit code {:?}", status.code());
+        let mut cmd = crate::video::quiet_command("attrib");
+        cmd.args(["+U", "-P"]);
+        if path.is_dir() {
+            cmd.arg(path.join("*")).args(["/S", "/D"]);
+        } else {
+            cmd.arg(path);
+        }
+        // `attrib` reports most problems as text and still ends with "success".
+        let out = cmd.output().context("Failed to run Windows attrib")?;
+        let message = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !out.status.success() || !message.is_empty() {
+            bail!("Windows could not free this item: {message}");
         }
         Ok(())
     }
     #[cfg(not(windows))]
-    {
-        let _ = path;
-        bail!("OneDrive placeholder dehydration is only supported on Windows 10/11")
-    }
+    bail!("Freeing OneDrive space is only supported on Windows 10/11")
+}
+
+fn is_under_onedrive(path: &Path) -> bool {
+    ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+        .iter()
+        .filter_map(|var| std::env::var_os(var))
+        .any(|root| !root.is_empty() && is_at_or_below_path(path, Path::new(&root)))
 }
 
 fn remove_quarantined_slot(quarantine_path: &Path) -> Result<()> {
