@@ -63,7 +63,7 @@ checks)      Chromium magic,        cross-check ->
                 ▼
 ┌──────────────────────────────────────────────────────────┐
 │ Step 3: 3-Tier Video Inspection (Ambiguous Big Videos)   │
-│ • Tier 1 ($0): Pure-Rust MP4/MOV header encoder/camera   │
+│ • Tier 1 ($0): MP4/MOV/MKV header: editor/camera, length │
 │ • Tier 2 (~$0.0005): Fast-seek 6 frames -> 2x3 JPEG grid │
 │ • Tier 3: Explicit opt-in banner showing exact cost est. │
 └───────────────┬──────────────────────────────────────────┘
@@ -90,6 +90,7 @@ scour/
 ├── Cargo.toml                       # Rust workspace manifest (scour-core, scour-cli, scour-ui)
 │
 ├── scripts/                         # Lightweight zero-compile Windows testing workflow
+│   ├── test-scour-dryrun.ps1        # Fake-folder, fake-AI test of the script (run in CI)
 │   ├── scour-dryrun.ps1             # Self-contained PowerShell 5.1 read-only script mirroring core logic -> JSON report
 │   └── run-scour-dryrun.cmd         # Double-click Windows launcher for scour-dryrun.ps1
 │
@@ -110,27 +111,30 @@ scour/
 │   │   ├── src/rules.rs             # Layer 1 TOML rule loader & evaluator
 │   │   ├── src/fingerprints.rs      # Layer 2 byte-verified cache & dev/game artifact detectors
 │   │   ├── src/orphans.rs           # Layer 4 Windows Registry + Program Files AppData orphan detector
-│   │   ├── src/quarantine.rs        # Same-drive _ScourQuarantine, JSON manifest, restore, purge, OneDrive dehydrate
-│   │   ├── src/video.rs             # Tier 1 MP4/MOV box parser, Tier 2 ffmpeg 2x3 contact sheet
+│   │   ├── src/quarantine.rs        # Same-drive _ScourQuarantine, JSON manifest, restore, purge, OneDrive "online only"
+│   │   ├── src/video.rs             # Tier 1 MP4/MOV/MKV header reader, ambiguity check, finding ffmpeg
+│   │   ├── src/frames.rs            # Tier 2 frames (ffmpeg or Windows Media Foundation) -> 2x3 JPEG sheet
 │   │   ├── src/ai.rs                # Hierarchical BYOK engine (Gemini / OpenAI / Ollama) + visual video triage
 │   │   ├── src/decision_api.rs      # Gemini + OpenAI Decisions API requests, answers and confidence thresholds
 │   │   ├── src/rulebook.rs          # Rulebook presets + "never touch" names enforced in code
-│   │   ├── src/config.rs            # Saved excluded folders
+│   │   ├── src/config.rs            # Saved excluded folders, Rulebook, AI settings, sizes and caps
+│   │   ├── src/overview.rs          # Totals per confidence tier and the disk map layout
+│   │   ├── src/report.rs            # Reads, audits and replays a report from scour-dryrun.ps1
 │   │   ├── src/secrets.rs           # Windows DPAPI / Unix 0600 BYOK API key store
-│   │   └── tests/safety_eval.rs     # Adversarial AI & cache-trap evaluation benchmark
+│   │   └── tests/                   # safety_eval.rs + traps.rs (safety), dryrun_report.rs (reports)
 │   │
-│   ├── scour-cli/                   # Companion CLI (`scour scan|ai|quarantine|key|inspect-video`)
+│   ├── scour-cli/                   # Companion CLI (`scour scan|ai|quarantine|key|inspect-video|inspect-report`)
 │   │   └── src/main.rs
 │   │
 │   └── scour-ui/                    # Cross-platform Qt 6 / QML desktop app via KDAB cxx-qt
 │       ├── build.rs                 # CxxQtBuilder::new_qml_module("com.scour.app")
-│       ├── qml/Main.qml             # Dark-mode Qt Quick Controls 2 UI (Scanner, Rulebook, Quarantine, Settings)
+│       ├── qml/Main.qml             # Dark-mode Qt Quick Controls 2 UI (Scanner, Disk Map, Rulebook, Quarantine, Settings)
 │       └── src/
 │           ├── main.rs              # QGuiApplication + QQmlApplicationEngine bootstrap
 │           ├── controller.rs        # ScourController QAbstractListModel + cxx_qt::Threading worker bridge
 │           └── quarantine_model.rs  # QuarantineModel QAbstractListModel (list, restore, purge)
 │
-└── .github/workflows/ci.yml         # Cross-platform CI matrix (Windows MSVC, Ubuntu, macOS)
+└── .github/workflows/               # ci.yml: tests on Windows, Ubuntu, macOS; release.yml: downloadable builds
 ```
 
 ---
@@ -153,7 +157,17 @@ scour/
   * **28/28** unit + real-world safety evaluation tests passing in `scour-core` (`safety_eval.rs`).
   * Reactive search & confidence-tier filtering, proportional size bars, last-touched age labels, and zero-warning QML layout in `scour-ui`.
 
+### Completed (After v0.2)
+* **AI:** Decision models (`gemini-decision-2`, `gpt-6-luna`), "never touch" names enforced in code, single big files judged one by one.
+* **Desktop app:** Space breakdown bar, clickable Disk Map, saved Rulebook and settings, Quarantine list across all drives, "Delete Older Than 30 Days", a question before anything is deleted for good, and "Keep Online Only" for OneDrive items (Windows).
+* **Detection:** Hard links counted once everywhere; cache rules for VS Code, Cursor, Windsurf, Steam, new Teams, Cargo and pnpm.
+* **Video:** Length and picture size from MP4/MOV/MKV headers; frames through Windows Media Foundation when `ffmpeg` is missing.
+* **Dry-run reports:** `scour inspect-report` sums up and audits a report, and can replay the AI step on it.
+* **Safety:** Paths that cannot be parsed are refused. `traps.rs` holds tables of trap situations and fails when `scour-dryrun.ps1` misses a cache rule.
+* **Downloads:** `release.yml` packs a portable Windows zip and a Linux tarball, and starts both programs from the packed files.
+
 ### Upcoming Milestones
-1. **Next Windows Dry-Run Benchmark:** Re-run `scripts/scour-dryrun.ps1` `v0.3.0` on real Windows drives to benchmark the single-pass speedup (`timings_ms`) and inspect `top_files` + `[PROTECTED_VAULT_OR_VM]` output.
-2. **Native Windows Media Foundation (`IMFSourceReader`):** Zero-dependency frame extraction fallback for Tier 2 video contact sheets when `ffmpeg` is absent.
-3. **Visual Disk-Usage Treemap & Distribution:** Interactive QML treemap view, expanded 150+ snapshot safety eval benchmark, and SignPath open-source Windows code signing.
+1. **Next Windows Dry-Run Benchmark:** Re-run `scripts/scour-dryrun.ps1` `v0.4.0` on real Windows drives to benchmark the single-pass speedup (`timings_ms`) and inspect `top_files` + `[PROTECTED_VAULT_OR_VM]` output.
+2. **First Real AI Run:** Try the decision models with a real API key on a real drive and compare the suggestions with what the user would pick.
+3. **Code Signing:** SignPath signing for the Windows downloads (needs the project owner to apply).
+4. **Bigger Safety Benchmark:** 150+ folder snapshots.

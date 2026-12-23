@@ -3,13 +3,9 @@
 > Updated automatically at the end of every work cycle so scheduled runs always resume cleanly from the latest verified state.
 
 ## Current Checkpoint
-- **Last verified commit:** `b1dd133` (`main`, 2026-12-21)
-- **Version:** `v0.2.0`
-- **Status:**
-  - `scour-core`: **28/28** unit + real-world safety evaluation tests passing.
-  - `scour-ui`: Qt 6 + KDAB `cxx-qt 0.10` compiling cleanly on Linux & Windows MSVC, **0 QML warnings** under `QT_QPA_PLATFORM=offscreen`.
-  - `scripts/scour-dryrun.ps1`: `v0.3.0`, 100% pure ASCII, read-only, single-pass inline Layer 2 + `.git`/cache pruning, verified end-to-end on real Windows PowerShell 5.1 in CI (`632 ms` scan).
-  - **GitHub Actions CI:** 5/5 green (`Core & CLI` on Windows/Ubuntu/macOS + `Desktop UI Qt 6` on Windows/Ubuntu).
+- **Last updated:** 2026-12-23
+- **Status:** M1 to M7 are finished, plus the disk map. `scripts/scour-dryrun.ps1` is at `v0.4.0`.
+- **Not tested yet:** the AI on real folders (one small call with a made-up folder worked), and "Keep Online Only" on a real OneDrive folder.
 - **Processed user dry-run reports:**
   - `/home/antigravity/upload/a48cd830-e5a6-49a0-ad76-37c9ae80c927/scour-dryrun-report.json` (`C:\` default folders + AppData)
   - `/home/antigravity/upload/0108a781-41df-4919-b0f7-9c8220be76d9/scour-dryrun-report.json` (Full `D:\`, 465.8 GB / 356,352 files)
@@ -31,29 +27,13 @@
 
 ## Autonomous Milestone Queue
 
-- [ ] **M1 — Hard-Link Deduplicated Sizing in Layer 1/2 + Expanded Windows App Cache Rules**
-  - Deduplicate hard links by File ID in `fingerprints.rs` (`measure_dir`) and `rules.rs` (`measure_dir_safe`) so sizes match `scanner.rs` exactly (e.g. Cargo hard-linked `target/`).
-  - Add safe, idle-checked Layer 1 rules in `rules/windows_caches.toml` and in lockstep in `scripts/scour-dryrun.ps1` for VS Code / Cursor / Windsurf (`Cache\Cache_Data`, `CachedData`), Steam `htmlcache`, Teams (New) WebView2 cache, and age-gated Cargo/pnpm package caches.
-  - Add regression tests in `crates/scour-core/tests/safety_eval.rs`.
+- [x] **M1** Hard links counted once, more Windows cache rules
+- [x] **M2** Saved Rulebook, settings and excluded folders
+- [x] **M3** Space breakdown bar and Quarantine clean-out controls
+- [x] **M4** `scour inspect-report` with AI replay
+- [x] **M5** Safety tests for 50+ situations (`safety_eval.rs`, `traps.rs`)
+- [x] **M6** Video frames without ffmpeg on Windows, length and picture size from headers
+- [x] **M7** Windows zip and Linux tarball (`release.yml`)
+- [x] Disk map in the desktop app
 
-- [ ] **(partly done: excluded folders are saved, editable in Settings, and mirrored as `-Exclude`; Rulebook text, thresholds and caps are not saved yet)** **M2 — Persistent User Config & Exclusions Manager (`config.rs` + QML Settings + PS1 `-Exclude`)**
-  - Add `crates/scour-core/src/config.rs` to persist user-excluded folders, custom Rulebook text, scan thresholds, and cost caps to the OS config dir (`%APPDATA%\scour\config.toml` / `~/.config/scour/config.toml`).
-  - Wire exclusions & persistent Rulebook/settings into `ScourController` and `Main.qml` (add/remove exclusion paths in Settings tab, 0 QML warnings).
-  - Mirror `-Exclude` parameter support in `scripts/scour-dryrun.ps1` and verify in Windows CI E2E.
-
-- [ ] **M3 — QML Visual Category Breakdown Bar & Quarantine Retention Controls (`scour-ui`)**
-  - Expose per-category / per-confidence-tier reclaimable size summaries in `ScourController` and render a clean visual storage breakdown bar at the top of the Scanner tab in `Main.qml`.
-  - Add "Purge Older Than 30 Days" + confirmation dialog and OneDrive "Free Local Space (Dehydrate)" action wired to `quarantine::purge_older_than` and `quarantine::dehydrate_onedrive_file`.
-
-- [ ] **M4 — Offline Dry-Run Report Inspector & AI Replay (`scour inspect-report`)**
-  - Add `scour inspect-report <path-to-scour-dryrun-report.json>` in `scour-cli` to summarize any Windows dry-run JSON report, audit safety counters/timings, and optionally run BYOK AI Rulebook triage directly against the saved anonymized folder summaries without re-scanning disk.
-  - Add integration tests using a synthetic `scour-dryrun/v1` JSON fixture.
-
-- [ ] **M5 — Expanded Safety & Adversarial Eval Suite (50+ Scenarios)**
-  - Expand `crates/scour-core/tests/safety_eval.rs` covering NTFS ADS, `\\?\Volume{GUID}`, Win32 trailing spaces/dots, nested `.git`/`.env` inside dev caches, Steam game installs vs `htmlcache`, Docker Desktop WSL2, malformed/wrapped LLM JSON responses (Gemini/OpenAI/Ollama), Unicode/deep paths, and hard-link dedup across Layer 1 & Layer 2.
-
-- [ ] **M6 — Modular Video Frame Extractor & Native Windows Fallback**
-  - Refactor `crates/scour-core/src/video.rs` around a clean `FrameExtractor` trait with `FfmpegExtractor` + native Windows fallback research/implementation (verified compiling cleanly on `windows-latest` MSVC CI) and richer Tier 1 MP4/MOV/MKV resolution/duration parsing.
-
-- [ ] **M7 — Portable Windows & Linux Release Packaging Workflow (`.github/workflows/release.yml`)**
-  - Add a tag-triggered (`v*`) GitHub Actions release workflow bundling `scour.exe` + `scour-ui.exe` (via `windeployqt`) into a portable Windows `.zip` with SHA-256 checksums, plus Ubuntu tarball, and document installation/release steps in `README.md`.
+What comes next is listed under "Upcoming Milestones" in `PRODUCT.md`.
