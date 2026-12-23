@@ -40,6 +40,8 @@ pub struct WalkOutput {
     pub folders: BTreeMap<PathBuf, FolderSummary>,
     pub top_level_dirs: Vec<PathBuf>,
     pub ambiguous_videos: Vec<FileClue>,
+    /// Large files sitting directly in a scanned drive root, outside any folder.
+    pub loose_files: Vec<FileClue>,
     /// Every visited directory path (even small ones) for Layer 2 fingerprint inspection.
     pub all_dirs: Vec<PathBuf>,
 }
@@ -67,6 +69,9 @@ const NOTABLE_EXTENSIONS: &[&str] = &[
     "srt", "vtt", "prproj", "drp", "aep", "veg", "fcpxml", "uproject", "sln", "csproj",
 ];
 
+/// How many large files per folder are remembered for one-by-one review (largest first).
+const MAX_LARGE_FILES_PER_FOLDER: usize = 200;
+
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm", "m4v", "mts"];
 
 /// Walk configured roots safely and build compact hierarchical `FolderSummary` records.
@@ -76,6 +81,7 @@ pub fn scan_roots(config: &ScanConfig, guard: &SafetyGuard) -> WalkOutput {
     let mut folders = BTreeMap::new();
     let mut top_level_dirs = Vec::new();
     let mut ambiguous_videos = Vec::new();
+    let mut loose_files = Vec::new();
     let mut all_dirs = Vec::new();
 
     let mut visited_dirs: HashSet<FileIdentity> = HashSet::new();
@@ -116,6 +122,13 @@ pub fn scan_roots(config: &ScanConfig, guard: &SafetyGuard) -> WalkOutput {
                                     top_level_dirs.push(child.clone());
                                 }
                             }
+                        } else if let Some(clue) =
+                            loose_root_file(&child, config, &cloud_roots, &mut stats)
+                        {
+                            if is_ambiguous(&clue, &[]) {
+                                ambiguous_videos.push(clue.clone());
+                            }
+                            loose_files.push(clue);
                         }
                     }
                 }
@@ -151,8 +164,84 @@ pub fn scan_roots(config: &ScanConfig, guard: &SafetyGuard) -> WalkOutput {
         folders,
         top_level_dirs,
         ambiguous_videos,
+        loose_files,
         all_dirs,
     }
+}
+
+/// Inspect one file that sits directly in a drive root. Counts it, and returns a clue if it is big.
+fn loose_root_file(
+    path: &Path,
+    config: &ScanConfig,
+    cloud_roots: &[PathBuf],
+    stats: &mut ScanStats,
+) -> Option<FileClue> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        stats.skipped_errors += 1;
+        return None;
+    };
+    if is_cloud_placeholder(&meta) {
+        stats.skipped_cloud_placeholders += 1;
+        return None;
+    }
+    if is_unsafe_reparse_or_symlink(path, &meta) {
+        stats.skipped_reparse_or_symlink += 1;
+        return None;
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    stats.files_scanned += 1;
+    stats.total_bytes_seen = stats.total_bytes_seen.saturating_add(meta.len());
+    (meta.len() >= config.min_large_file_bytes).then(|| {
+        let synced = cloud_roots.iter().any(|r| path.starts_with(r));
+        large_file_clue(path, meta.len(), effective_touch_time(&meta), synced)
+    })
+}
+
+/// Describe one large file, reading only container headers for videos (Tier 1).
+fn large_file_clue(
+    path: &Path,
+    size_bytes: u64,
+    last_touched: Option<DateTime<Utc>>,
+    is_cloud_synced: bool,
+) -> FileClue {
+    let extension = extension_key(path);
+    let mut clue = FileClue {
+        path: path.to_path_buf(),
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        size_bytes,
+        last_touched,
+        is_cloud_synced,
+        video_encoder: None,
+        video_camera_maker: None,
+        extension,
+    };
+    if VIDEO_EXTENSIONS.contains(&clue.extension.as_str()) {
+        if let Ok(vmeta) = video::probe_container_metadata(path) {
+            clue.video_encoder = vmeta.encoder;
+            clue.video_camera_maker = vmeta.camera_maker;
+        }
+    }
+    clue
+}
+
+/// Videos that neither metadata nor neighbors can explain (e.g. `C0014.MP4`) are offered for the
+/// optional Tier 2 contact sheet.
+fn is_ambiguous(clue: &FileClue, neighbor_clues: &[String]) -> bool {
+    VIDEO_EXTENSIONS.contains(&clue.extension.as_str())
+        && clue.video_encoder.is_none()
+        && video::looks_like_ambiguous_video(clue, neighbor_clues)
+}
+
+fn extension_key(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .unwrap_or_else(|| "none".to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -282,6 +371,12 @@ fn walk_dir(
             ) {
                 total_size = total_size.saturating_add(child_summary.total_size_bytes);
                 file_count = file_count.saturating_add(child_summary.file_count);
+                for (ext, count) in &child_summary.extension_counts {
+                    *extension_counts.entry(ext.clone()).or_insert(0) += count;
+                }
+                for (ext, bytes) in &child_summary.extension_bytes {
+                    *extension_bytes.entry(ext.clone()).or_insert(0) += bytes;
+                }
                 newest_touch = max_opt_time(newest_touch, child_summary.last_touched);
                 if child_summary.total_size_bytes >= config.min_folder_size_bytes {
                     child_dirs.push(path);
@@ -310,11 +405,7 @@ fn walk_dir(
 
             let fname = entry.file_name().to_string_lossy().to_string();
             let fname_lower = fname.to_lowercase();
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_lowercase())
-                .unwrap_or_else(|| "none".to_string());
+            let ext = extension_key(&path);
 
             if guard.is_precious_vault_ext(&ext) {
                 contains_precious_vault = true;
@@ -341,39 +432,26 @@ fn walk_dir(
 
             // Track large individual files + Tier 1 metadata probe for big videos.
             if counted_size >= config.min_large_file_bytes {
-                let mut clue = FileClue {
-                    path: path.clone(),
-                    name: fname,
-                    extension: ext.clone(),
-                    size_bytes: counted_size,
-                    last_touched: touched,
+                top_files.push(large_file_clue(
+                    &path,
+                    counted_size,
+                    touched,
                     is_cloud_synced,
-                    video_encoder: None,
-                    video_camera_maker: None,
-                };
-
-                if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
-                    if let Ok(vmeta) = video::probe_container_metadata(&path) {
-                        clue.video_encoder = vmeta.encoder;
-                        clue.video_camera_maker = vmeta.camera_maker;
-                    }
-                    // If Tier 1 container metadata couldn't identify an editor/encoder and filename
-                    // looks generic (e.g. C0014.MP4 / DSC_0102.MOV), flag for optional Tier 2 contact sheet.
-                    if clue.video_encoder.is_none()
-                        && video::looks_like_ambiguous_video(&clue, &neighbor_clues)
-                    {
-                        ambiguous_videos.push(clue.clone());
-                    }
-                }
-
-                top_files.push(clue);
+                ));
             }
         }
     }
 
-    // Keep top 10 largest direct files sorted descending.
+    // Judge ambiguity only now that every neighbor is known, so it does not depend on listing order.
+    ambiguous_videos.extend(
+        top_files
+            .iter()
+            .filter(|clue| is_ambiguous(clue, &neighbor_clues))
+            .cloned(),
+    );
+
     top_files.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
-    top_files.truncate(10);
+    top_files.truncate(MAX_LARGE_FILES_PER_FOLDER);
 
     let summary = FolderSummary {
         path: dir.to_path_buf(),

@@ -25,7 +25,7 @@ Scour solves this in two stages:
 2. **License:** **GPL-3.0** (`LICENSE`). Keep all contributions GPL-3.0 compatible.
 3. **No Custom-Trained Neural Model:**
    * **Do NOT** propose or build a custom-trained neural network from scratch to classify files. "90% accuracy" is dangerously bad for a file cleaner (20 mistakes per 200 folders destroys trust).
-   * Instead, use existing multimodal LLMs (Gemini Flash, OpenAI-compatible, or local Ollama) plus our automated **Safety Eval Suite** (`crates/scour-core/tests/safety_eval.rs`) tuned for **0% false positives** on protected data.
+   * Instead, use existing decision models (`gemini-decision-2`, OpenAI `gpt-6-luna` on the Decisions API) or multimodal LLMs (OpenAI-compatible, local Ollama) plus our automated **Safety Eval Suite** (`crates/scour-core/tests/safety_eval.rs`) tuned for **0% false positives** on protected data.
 4. **BYOK Privacy Only (Bring Your Own Key):**
    * Users always supply their own API key (or point Scour at local Ollama / LM Studio).
    * **Never** build a middleman backend server that receives user file paths or API keys. All AI requests go straight from the user's PC to the AI provider.

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "claude/**"]
   pull_request:
 
 jobs:
@@ -69,6 +69,12 @@ jobs:
             exit 1
           }
           Write-Host "PowerShell 5.1 E2E dry-run verified ($($parsed.scan_stats.files_scanned) files, $($parsed.timings_ms.scan_and_layer2_ms) ms scan)."
+      - name: Test dry-run script rules, privacy and AI triage (fake folders, fake AI)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-scour-dryrun.ps1 -Script "$((Get-Location).Path)\scripts\scour-dryrun.ps1" -Work "$env:RUNNER_TEMP\scour-script-test"
+          exit $LASTEXITCODE
       - name: Build release CLI binary
         run: cargo build --release -p scour-cli
 

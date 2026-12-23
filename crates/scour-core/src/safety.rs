@@ -55,6 +55,12 @@ pub enum ProtectionReason {
     ContainsExecutableInstall,
     PreciousVaultOrVm(String),
     QuarantineDirectory,
+    /// The folder is allowed, but something the user excluded lives further down inside it.
+    ContainsUserExclusion,
+    /// A "never touch" word from the user's Rulebook matches this path or something inside it.
+    RulebookKeep(String),
+    /// Part of the folder could not be read, so its contents cannot be proven safe.
+    UnreadableContents,
 }
 
 /// Fail-closed path guard used before scanning, AI prompting, and right at the quarantine/deletion sink.
@@ -68,6 +74,8 @@ pub struct SafetyGuard {
     user_exclusions: Vec<PathBuf>,
     home_dir: Option<PathBuf>,
     username: Option<String>,
+    /// Resolved `%TEMP%` folder (lowercase, backslashes, no trailing separator).
+    user_temp: Option<String>,
 }
 
 impl Default for SafetyGuard {
@@ -115,12 +123,38 @@ impl SafetyGuard {
             user_exclusions,
             home_dir,
             username,
+            user_temp: std::env::var("TEMP")
+                .or_else(|_| std::env::var("TMP"))
+                .ok()
+                .and_then(|t| normalized_temp_root(Path::new(&t))),
         })
     }
 
     pub fn with_exclusions(mut self, exclusions: Vec<PathBuf>) -> Self {
         self.user_exclusions = exclusions;
         self
+    }
+
+    /// Override the resolved `%TEMP%` folder (used by tests).
+    pub fn with_user_temp(mut self, temp: &Path) -> Self {
+        self.user_temp = normalized_temp_root(temp);
+        self
+    }
+
+    /// True when `path` is exactly the current user's `%TEMP%` folder.
+    pub fn is_user_temp_root(&self, path: &Path) -> bool {
+        self.user_temp.as_deref() == Some(comparable_path(path).as_str())
+    }
+
+    /// True when `path` sits directly inside the current user's `%TEMP%` folder.
+    fn is_user_temp_child(&self, path: &Path) -> bool {
+        let Some(temp) = self.user_temp.as_deref() else {
+            return false;
+        };
+        comparable_path(path)
+            .strip_prefix(temp)
+            .and_then(|rest| rest.strip_prefix('\\'))
+            .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains('\\'))
     }
 
     /// Check whether a path is strictly protected and MUST NEVER be modified, moved, or deleted.
@@ -270,9 +304,19 @@ impl SafetyGuard {
             return None;
         }
 
+        // Two narrow exceptions, both limited to one exact location:
+        // - Firefox keeps rebuildable caches under a folder called `Profiles`.
+        // - Leftover installers in `%TEMP%` naturally contain `.exe`/`.dll`/`.sys` files.
+        //   Databases, keys and saves stay protected there, at any depth.
+        let is_firefox_cache = is_firefox_cache_path(&comparable_path(path));
+        let is_temp_child = self.is_user_temp_child(path);
+
         // Check every path segment (supporting both Windows `\` and Unix `/` separators).
         for seg in lower_full.split(['\\', '/']) {
             let trimmed = seg.trim_end_matches(|c| c == '.' || c == ' ');
+            if is_firefox_cache && trimmed == "profiles" {
+                continue;
+            }
             if !trimmed.is_empty() && self.appdata_blocked_names.contains(trimmed) {
                 return Some(ProtectionReason::AppDataNeverTouchName(trimmed.to_string()));
             }
@@ -281,7 +325,8 @@ impl SafetyGuard {
         // Check file extension if this is a file.
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext_lower = ext.to_lowercase();
-            if self.appdata_blocked_exts.contains(&ext_lower) {
+            let waived = is_temp_child && is_program_file_ext(&ext_lower);
+            if !waived && self.appdata_blocked_exts.contains(&ext_lower) {
                 return Some(ProtectionReason::AppDataNeverTouchExtension(ext_lower));
             }
         }
@@ -289,7 +334,23 @@ impl SafetyGuard {
         // If this is a directory on disk, verify it does not directly contain installed `.exe`/`.dll`
         // or protected SQLite/key/save files (top-level inspection so we never delete an app install
         // living in `%LocalAppData%\Programs` or `%LocalAppData%\<App>`).
-        if path.is_dir() {
+        if is_temp_child && path.is_dir() {
+            for entry in WalkDir::new(path).min_depth(1).follow_links(false) {
+                let Ok(entry) = entry else {
+                    return Some(ProtectionReason::UnreadableContents);
+                };
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if self.appdata_blocked_names.contains(&name) {
+                    return Some(ProtectionReason::AppDataNeverTouchName(name));
+                }
+                if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
+                    let ext_l = ext.to_lowercase();
+                    if !is_program_file_ext(&ext_l) && self.appdata_blocked_exts.contains(&ext_l) {
+                        return Some(ProtectionReason::AppDataNeverTouchExtension(ext_l));
+                    }
+                }
+            }
+        } else if path.is_dir() {
             if let Ok(read_dir) = std::fs::read_dir(path) {
                 for entry in read_dir.flatten().take(256) {
                     let fname = entry.file_name().to_string_lossy().to_lowercase();
@@ -358,27 +419,87 @@ impl SafetyGuard {
         None
     }
 
-    /// Anonymize a path before sending to an external BYOK AI provider:
-    /// masks the OS username (`C:\Users\Fahim\...` -> `C:\Users\%USER%\...`,
-    /// `/home/fahim/...` -> `/home/%USER%/...`).
-    pub fn anonymize_path(&self, path: &Path) -> String {
-        let mut s = path.to_string_lossy().to_string();
-        if let Some(ref user) = self.username {
-            // Replace exact segment occurrences only, preserving drive/structure.
-            for sep in ['\\', '/'] {
-                let needle = format!("{sep}{user}{sep}");
-                let replacement = format!("{sep}%USER%{sep}");
-                s = replace_case_insensitive(&s, &needle, &replacement);
+    /// True if a folder the user excluded is this path, or sits anywhere inside it.
+    pub fn contains_user_exclusion(&self, path: &Path) -> bool {
+        self.user_exclusions
+            .iter()
+            .any(|excl| is_at_or_below_path(excl, path))
+    }
 
-                let suffix = format!("{sep}{user}");
-                if s.to_lowercase().ends_with(&suffix.to_lowercase()) {
-                    let keep = s.len() - suffix.len();
-                    s.truncate(keep);
-                    s.push_str(&format!("{sep}%USER%"));
+    /// Full-depth check used right before a whole folder is suggested by the AI or moved.
+    ///
+    /// Moving a folder moves everything inside it, so this looks all the way down for excluded
+    /// folders, VM disks / vaults, and the Rulebook's "never touch" words. Anything unreadable
+    /// counts as unsafe. Paths that do not exist only get the name checks.
+    pub fn check_subtree(&self, path: &Path, keep_words: &[String]) -> Option<ProtectionReason> {
+        if self.contains_user_exclusion(path) {
+            return Some(ProtectionReason::ContainsUserExclusion);
+        }
+        // Match against the masked path, so a username like "Family" does not protect everything.
+        if let Some(word) = find_keep_word(Path::new(&self.anonymize_path(path)), keep_words) {
+            return Some(ProtectionReason::RulebookKeep(word));
+        }
+        if let Some(reason) = self.check_precious_vault(path) {
+            return Some(reason);
+        }
+        if !path.is_dir() {
+            return None;
+        }
+
+        for entry in WalkDir::new(path).min_depth(1).follow_links(false) {
+            let Ok(entry) = entry else {
+                return Some(ProtectionReason::UnreadableContents);
+            };
+            let relative = entry.path().strip_prefix(path).unwrap_or(entry.path());
+            if let Some(word) = find_keep_word(relative, keep_words) {
+                return Some(ProtectionReason::RulebookKeep(word));
+            }
+            if entry.file_type().is_file() {
+                if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
+                    if self.is_precious_vault_ext(ext) {
+                        return Some(ProtectionReason::PreciousVaultOrVm(ext.to_lowercase()));
+                    }
                 }
             }
         }
-        s
+
+        None
+    }
+
+    /// Anonymize a path before sending to an external BYOK AI provider:
+    /// masks the OS username (`C:\Users\Fahim\...` -> `C:\Users\%USER%\...`,
+    /// `/home/fahim/...` -> `/home/%USER%/...`). The folder right below `Users` or `home` is
+    /// always masked, which also covers Windows short names such as `FAHIMS~1`.
+    pub fn anonymize_path(&self, path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        let user = self.username.as_ref().map(|u| u.to_lowercase());
+        let mut out = String::with_capacity(raw.len());
+        let mut previous = String::new();
+        let mut seen_named_segments = 0usize;
+
+        for (idx, piece) in raw.split_inclusive(['\\', '/']).enumerate() {
+            let segment = piece.trim_end_matches(['\\', '/']);
+            let separator = &piece[segment.len()..];
+            let lower = segment.to_lowercase();
+            let is_drive = segment.ends_with(':') || segment == "?" || segment == ".";
+            if !segment.is_empty() && !is_drive {
+                seen_named_segments += 1;
+            }
+
+            let is_profile_folder = seen_named_segments == 2
+                && matches!(previous.as_str(), "users" | "home")
+                && !matches!(lower.as_str(), "public" | "default" | "all users");
+            let is_username = idx > 0 && !segment.is_empty() && user.as_ref() == Some(&lower);
+
+            if is_profile_folder || is_username {
+                out.push_str("%USER%");
+            } else {
+                out.push_str(segment);
+            }
+            out.push_str(separator);
+            previous = lower;
+        }
+        out
     }
 
     /// Check if a path is excluded by user privacy rules (never send to AI).
@@ -609,52 +730,71 @@ fn normalize_unix_path(s: &str) -> String {
     }
 }
 
-fn paths_equal_normalized(a: &Path, b: &Path) -> bool {
-    let sa = a
-        .to_string_lossy()
-        .replace('/', "\\")
+/// Lowercase, backslash-only form without a `\\?\` prefix or trailing separator, so the same
+/// folder always compares equal no matter how it was written.
+fn comparable_path(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    normalized
+        .strip_prefix("\\\\?\\")
+        .unwrap_or(&normalized)
         .trim_end_matches('\\')
-        .to_lowercase();
-    let sb = b
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase();
-    sa == sb
+        .to_string()
 }
 
-fn is_at_or_below_path(candidate: &Path, root: &Path) -> bool {
-    let ca = candidate
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase();
-    let ra = root
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase();
+/// Accept `%TEMP%` only when the folder is really called `Temp` or `Tmp`, so a misconfigured
+/// variable such as `TEMP=D:\` can never turn a whole drive into "temporary files".
+fn normalized_temp_root(temp: &Path) -> Option<String> {
+    let normalized = comparable_path(temp);
+    let (parent, leaf) = normalized.rsplit_once('\\')?;
+    (matches!(leaf, "temp" | "tmp") && !parent.is_empty()).then(|| normalized.clone())
+}
+
+/// Matches only `...\Mozilla\Firefox\Profiles\<profile>\cache2` and `...\startupCache`.
+fn is_firefox_cache_path(comparable: &str) -> bool {
+    comparable
+        .split_once("\\mozilla\\firefox\\profiles\\")
+        .and_then(|(_, rest)| rest.split('\\').nth(1))
+        .is_some_and(|sub| matches!(sub, "cache2" | "startupcache"))
+}
+
+/// Find the first "never touch" word that matches a path. Plain words match anywhere inside a
+/// folder or file name (`Family` also protects `Family_Trip`), dot-names such as `.git` must match
+/// a whole name, and words that contain a separator (`steamapps\common`) match across folders.
+pub fn find_keep_word(path: &Path, keep_words: &[String]) -> Option<String> {
+    if keep_words.is_empty() {
+        return None;
+    }
+    let normalized = comparable_path(path);
+    keep_words
+        .iter()
+        .find(|word| {
+            let w = word.replace('/', "\\").to_lowercase();
+            if w.is_empty() {
+                false
+            } else if w.contains('\\') {
+                format!("\\{normalized}\\").contains(&format!("\\{}\\", w.trim_matches('\\')))
+            } else if w.starts_with('.') {
+                normalized.split('\\').any(|seg| seg == w)
+            } else {
+                normalized.split('\\').any(|seg| seg.contains(&w))
+            }
+        })
+        .cloned()
+}
+
+fn paths_equal_normalized(a: &Path, b: &Path) -> bool {
+    comparable_path(a) == comparable_path(b)
+}
+
+pub fn is_at_or_below_path(candidate: &Path, root: &Path) -> bool {
+    let ca = comparable_path(candidate);
+    let ra = comparable_path(root);
     !ra.is_empty() && (ca == ra || ca.starts_with(&format!("{}\\", ra)))
 }
 
-fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
-        return haystack.to_string();
-    }
-    let hay_lower = haystack.to_lowercase();
-    let needle_lower = needle.to_lowercase();
-    let mut result = String::with_capacity(haystack.len());
-    let mut last = 0;
-    for (idx, _) in hay_lower.match_indices(&needle_lower) {
-        if idx < last {
-            continue;
-        }
-        result.push_str(&haystack[last..idx]);
-        result.push_str(replacement);
-        last = idx + needle.len();
-    }
-    result.push_str(&haystack[last..]);
-    result
+/// Program files are normal leftovers of installers in `%TEMP%`.
+fn is_program_file_ext(ext: &str) -> bool {
+    matches!(ext, "exe" | "dll" | "sys")
 }
 
 #[cfg(test)]
@@ -746,5 +886,58 @@ mod tests {
             guard.check_protected(&target),
             Some(ProtectionReason::UserExcluded)
         );
+    }
+
+    #[test]
+    fn anonymize_masks_profile_folder_and_survives_unicode() {
+        let guard = SafetyGuard::default();
+        assert_eq!(
+            guard.anonymize_path(Path::new(r"C:\Users\SOMEON~1\Downloads\clip.mp4")),
+            r"C:\Users\%USER%\Downloads\clip.mp4"
+        );
+        assert_eq!(
+            guard.anonymize_path(Path::new("/home/someone/Videos")),
+            "/home/%USER%/Videos"
+        );
+        // Lowercasing this letter changes its byte length, which used to break byte offsets.
+        let odd = "D:\\\u{130}\u{130}\u{130}\\Videos";
+        assert_eq!(guard.anonymize_path(Path::new(odd)), odd);
+    }
+
+    #[test]
+    fn firefox_cache_is_allowed_but_the_profile_is_not() {
+        let guard = SafetyGuard::default();
+        let base = r"C:\Users\Alice\AppData\Local\Mozilla\Firefox\Profiles\ab12.default";
+        for ok in ["cache2", "startupCache"] {
+            let p = PathBuf::from(format!(r"{base}\{ok}"));
+            assert_eq!(guard.check_appdata_guard(&p), None, "{ok}");
+        }
+        assert!(guard.check_appdata_guard(Path::new(base)).is_some());
+        assert!(guard
+            .check_appdata_guard(&PathBuf::from(format!(r"{base}\storage")))
+            .is_some());
+        assert!(guard
+            .check_appdata_guard(Path::new(
+                r"C:\Users\Alice\AppData\Local\Other\Profiles\x\cache2"
+            ))
+            .is_some());
+    }
+
+    #[test]
+    fn keep_words_match_names_not_random_substrings_of_dot_files() {
+        let words = vec!["Family".to_string(), ".git".into(), r"steamapps\common".into()];
+        let hit = |p: &str| find_keep_word(Path::new(p), &words);
+        assert_eq!(hit(r"D:\Videos\family_trip_2019").as_deref(), Some("Family"));
+        assert_eq!(hit(r"D:\Code\app\.git").as_deref(), Some(".git"));
+        assert_eq!(hit(r"D:\Code\app\.gitignore"), None);
+        assert!(hit(r"D:\SteamLibrary\steamapps\common\Game").is_some());
+        assert_eq!(hit(r"D:\YouTube\Ep12"), None);
+    }
+
+    #[test]
+    fn misconfigured_temp_variable_is_ignored() {
+        assert_eq!(normalized_temp_root(Path::new(r"D:\")), None);
+        assert_eq!(normalized_temp_root(Path::new(r"D:\Projects")), None);
+        assert!(normalized_temp_root(Path::new(r"C:\Users\A\AppData\Local\Temp\")).is_some());
     }
 }

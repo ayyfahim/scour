@@ -85,9 +85,10 @@ impl QuarantineManager {
                 reason
             );
         }
-        if let Some(reason) = guard.check_precious_vault(&candidate.path) {
+        // Moving a folder moves everything inside it, so look all the way down.
+        if let Some(reason) = guard.check_subtree(&candidate.path, &[]) {
             bail!(
-                "Refused to quarantine VM disk or encrypted vault path {:?}: {:?}",
+                "Refused to quarantine {:?} because of what is inside it: {:?}",
                 candidate.path,
                 reason
             );
@@ -103,6 +104,9 @@ impl QuarantineManager {
         fs::create_dir_all(&q_root)
             .with_context(|| format!("Failed to create quarantine root {:?}", q_root))?;
 
+        // Read the undo list first: if it is damaged, stop before anything has moved.
+        let mut manifest = self.load_manifest(&q_root)?;
+
         let entry_id = Uuid::new_v4().to_string();
         let leaf_name = candidate
             .path
@@ -114,12 +118,15 @@ impl QuarantineManager {
         let dest_path = slot_dir.join(&leaf_name);
 
         // Instant same-volume metadata rename (no copying).
-        fs::rename(&candidate.path, &dest_path).with_context(|| {
-            format!(
-                "Failed to move {:?} into quarantine {:?}",
-                candidate.path, dest_path
-            )
-        })?;
+        if let Err(err) = fs::rename(&candidate.path, &dest_path) {
+            let _ = fs::remove_dir(&slot_dir);
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to move {:?} into quarantine {:?}",
+                    candidate.path, dest_path
+                )
+            });
+        }
 
         let entry = QuarantineEntry {
             id: entry_id,
@@ -131,12 +138,46 @@ impl QuarantineManager {
             quarantined_at: Utc::now(),
         };
 
-        let mut manifest = self.load_manifest(&q_root)?;
         manifest.version = 1;
         manifest.entries.push(entry.clone());
-        self.save_manifest(&q_root, &manifest)?;
+        if let Err(err) = self.save_manifest(&q_root, &manifest) {
+            // Without an undo record the item could not be restored later, so put it back now.
+            fs::rename(&entry.quarantine_path, &entry.original_path).with_context(|| {
+                format!(
+                    "Could not write the undo list ({err}) and could not move the item back. It is at {:?}",
+                    entry.quarantine_path
+                )
+            })?;
+            let _ = fs::remove_dir(&slot_dir);
+            return Err(err).context("Could not write the undo list, so the item was put back");
+        }
 
         Ok(entry)
+    }
+
+    /// Every quarantine folder that exists right now. On Windows each drive has its own.
+    pub fn existing_roots(&self) -> Vec<PathBuf> {
+        if let Some(ref custom) = self.custom_root {
+            return vec![custom.clone()];
+        }
+        let candidates: Vec<PathBuf> = if cfg!(windows) {
+            ('C'..='Z')
+                .map(|drive| PathBuf::from(format!("{drive}:\\{QUARANTINE_DIR_NAME}")))
+                .collect()
+        } else {
+            vec![same_drive_quarantine_root(Path::new("/"))]
+        };
+        candidates.into_iter().filter(|p| p.is_dir()).collect()
+    }
+
+    /// Find which quarantine folder holds an entry.
+    pub fn find_root_of(&self, entry_id: &str) -> Result<PathBuf> {
+        for root in self.existing_roots() {
+            if self.list_entries(&root)?.iter().any(|e| e.id == entry_id) {
+                return Ok(root);
+            }
+        }
+        bail!("Quarantine entry '{}' not found on any drive", entry_id)
     }
 
     /// List all quarantined items in a given quarantine root.
@@ -215,10 +256,16 @@ impl QuarantineManager {
         let mut removed_count = 0usize;
         let mut freed_bytes = 0u64;
         let mut kept = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
 
         for entry in manifest.entries.drain(..) {
             if (now - entry.quarantined_at).num_days() >= older_than_days {
-                remove_quarantined_slot(&entry.quarantine_path)?;
+                // One stuck item must not lose track of the items already removed.
+                if let Err(err) = remove_quarantined_slot(&entry.quarantine_path) {
+                    failures.push(format!("{}: {err}", entry.original_path.display()));
+                    kept.push(entry);
+                    continue;
+                }
                 removed_count += 1;
                 freed_bytes = freed_bytes.saturating_add(entry.size_bytes);
             } else {
@@ -228,6 +275,14 @@ impl QuarantineManager {
 
         manifest.entries = kept;
         self.save_manifest(q_root, &manifest)?;
+        if !failures.is_empty() {
+            bail!(
+                "Purged {} item(s), but {} could not be deleted and stay listed: {}",
+                removed_count,
+                failures.len(),
+                failures.join("; ")
+            );
+        }
         Ok((removed_count, freed_bytes))
     }
 
@@ -351,6 +406,77 @@ mod tests {
         assert_eq!(restored, work);
         assert!(video.exists());
         assert_eq!(mgr.list_entries(&q_root).unwrap().len(), 0);
+    }
+
+    fn candidate(path: PathBuf) -> CleanupCandidate {
+        CleanupCandidate {
+            id: "t".to_string(),
+            path,
+            size_bytes: 1,
+            file_count: 1,
+            layer: DetectionLayer::AiRulebook,
+            confidence: Confidence::HighAi,
+            category: "t".to_string(),
+            reason: "t".to_string(),
+            last_touched: None,
+            is_cloud_synced: false,
+            video_deep_scan_eligible: false,
+            default_selected: false,
+        }
+    }
+
+    #[test]
+    fn damaged_undo_list_stops_before_anything_moves() {
+        let tmp = tempdir().unwrap();
+        let item = tmp.path().join("Old_Render");
+        fs::create_dir_all(&item).unwrap();
+        let q_root = tmp.path().join("q");
+        fs::create_dir_all(&q_root).unwrap();
+        fs::write(q_root.join(MANIFEST_FILE_NAME), b"{ not json").unwrap();
+
+        let mgr = QuarantineManager::with_root(q_root);
+        let res = mgr.quarantine_candidate(&candidate(item.clone()), &SafetyGuard::default());
+        assert!(res.is_err());
+        assert!(item.exists(), "item must stay where it was");
+    }
+
+    #[test]
+    fn unwritable_undo_list_puts_the_item_back() {
+        let tmp = tempdir().unwrap();
+        let item = tmp.path().join("Old_Render");
+        fs::create_dir_all(&item).unwrap();
+        fs::write(item.join("a.mp4"), b"x").unwrap();
+        let q_root = tmp.path().join("q");
+        // A folder where the temporary undo list should go makes saving it fail.
+        fs::create_dir_all(q_root.join(format!("{MANIFEST_FILE_NAME}.tmp"))).unwrap();
+
+        let mgr = QuarantineManager::with_root(q_root);
+        let res = mgr.quarantine_candidate(&candidate(item.clone()), &SafetyGuard::default());
+        assert!(res.is_err());
+        assert!(item.join("a.mp4").exists(), "item must be put back");
+    }
+
+    #[test]
+    fn sink_refuses_folders_with_protected_contents_deep_inside() {
+        let tmp = tempdir().unwrap();
+        let mgr = QuarantineManager::with_root(tmp.path().join("q"));
+
+        let with_vault = tmp.path().join("Stuff");
+        let deep = with_vault.join("a").join("b").join("c").join("d");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("wallet.kdbx"), b"x").unwrap();
+        assert!(mgr
+            .quarantine_candidate(&candidate(with_vault.clone()), &SafetyGuard::default())
+            .is_err());
+
+        let parent = tmp.path().join("Media");
+        let family = parent.join("2019").join("Kids");
+        fs::create_dir_all(&family).unwrap();
+        let guard = SafetyGuard::default().with_exclusions(vec![family]);
+        assert!(mgr
+            .quarantine_candidate(&candidate(parent.clone()), &guard)
+            .is_err());
+        assert!(with_vault.exists() && parent.exists());
     }
 
     #[test]

@@ -90,13 +90,14 @@ pub struct FolderSummary {
     pub file_count: u64,
     pub subdir_count: u64,
     pub depth: usize,
-    /// Extension histogram: extension (lowercase, without dot) -> file count.
+    /// Extension histogram for everything inside, subfolders included: extension (lowercase,
+    /// without dot) -> file count.
     pub extension_counts: BTreeMap<String, u64>,
     /// Extension total byte breakdown for top extensions.
     pub extension_bytes: BTreeMap<String, u64>,
     /// Notable neighbor file names (thumbnails, scripts, captions, project anchors, etc.).
     pub neighbor_clues: Vec<String>,
-    /// Largest direct files inside this folder (for targeted file-level inspection).
+    /// Largest direct files inside this folder, looked at one by one after GO_DEEPER.
     pub top_files: Vec<FileClue>,
     /// Effective last-touched timestamp: `max(modified, created)`.
     pub last_touched: Option<DateTime<Utc>>,
@@ -117,7 +118,7 @@ impl FolderSummary {
         let mut exts: Vec<(&String, &u64)> = self.extension_counts.iter().collect();
         exts.sort_by(|a, b| b.1.cmp(a.1));
         let ext_summary = if exts.is_empty() {
-            "no direct files".to_string()
+            "no files".to_string()
         } else {
             exts.into_iter()
                 .take(4)
@@ -211,6 +212,100 @@ pub struct FileClue {
     pub video_camera_maker: Option<String>,
 }
 
+impl FileClue {
+    /// Compact 1-line summary for a single large file, in the same shape as a folder line:
+    /// `D:\Videos\ep12_final.mp4 — [FILE] 3.10 GB — untouched 90d | enc=FFmpeg / Lavf`
+    pub fn to_prompt_line(
+        &self,
+        anonymized_path: &str,
+        neighbor_clues: &[String],
+        now: DateTime<Utc>,
+    ) -> String {
+        let mut line = format!(
+            "{} — [FILE] {} — {}",
+            anonymized_path,
+            format_bytes(self.size_bytes),
+            age_phrase(self.last_touched, now)
+        );
+        if let Some(ref enc) = self.video_encoder {
+            line.push_str(&format!(" | enc={enc}"));
+        }
+        if let Some(ref cam) = self.video_camera_maker {
+            line.push_str(&format!(" | cam={cam}"));
+        }
+        let clues = clue_list(neighbor_clues, &self.name);
+        if !clues.is_empty() {
+            line.push_str(&format!(" | clues: {clues}"));
+        }
+        if self.is_cloud_synced {
+            line.push_str(" [CLOUD_SYNCED]");
+        }
+        line
+    }
+
+    /// Plain-English facts shown to the user next to an AI suggestion.
+    pub fn plain_facts(&self, neighbor_clues: &[String], now: DateTime<Utc>) -> String {
+        let mut facts = vec![
+            format_bytes(self.size_bytes),
+            age_phrase(self.last_touched, now),
+        ];
+        if let Some(ref enc) = self.video_encoder {
+            facts.push(format!("exported with {enc}"));
+        }
+        if let Some(ref cam) = self.video_camera_maker {
+            facts.push(format!("filmed on {cam}"));
+        }
+        let clues = clue_list(neighbor_clues, &self.name);
+        if !clues.is_empty() {
+            facts.push(format!("next to {clues}"));
+        }
+        facts.join(", ")
+    }
+}
+
+impl FolderSummary {
+    /// Plain-English facts shown to the user next to an AI suggestion.
+    pub fn plain_facts(&self, now: DateTime<Utc>) -> String {
+        let mut exts: Vec<(&String, &u64)> = self.extension_counts.iter().collect();
+        exts.sort_by(|a, b| b.1.cmp(a.1));
+        let mut files = format!("{} files", self.file_count);
+        if !exts.is_empty() {
+            let main: Vec<String> = exts
+                .iter()
+                .take(2)
+                .map(|(ext, _)| format!(".{ext}"))
+                .collect();
+            files.push_str(&format!(" (mostly {})", main.join(", ")));
+        }
+        let mut facts = vec![
+            format_bytes(self.total_size_bytes),
+            files,
+            age_phrase(self.last_touched, now),
+        ];
+        let clues = clue_list(&self.neighbor_clues, "");
+        if !clues.is_empty() {
+            facts.push(format!("contains {clues}"));
+        }
+        facts.join(", ")
+    }
+}
+
+fn age_phrase(last_touched: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+    last_touched
+        .map(|dt| format!("untouched {}d", (now - dt).num_days().max(0)))
+        .unwrap_or_else(|| "age unknown".to_string())
+}
+
+fn clue_list(clues: &[String], own_name: &str) -> String {
+    clues
+        .iter()
+        .filter(|c| c.as_str() != own_name)
+        .take(4)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Configuration for a local filesystem scan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanConfig {
@@ -270,6 +365,9 @@ pub struct ScanReport {
     pub top_level_dirs: Vec<PathBuf>,
     /// Large ambiguous video files eligible for optional Tier 2 contact-sheet AI inspection.
     pub ambiguous_videos: Vec<FileClue>,
+    /// Large files sitting directly in a drive root (`D:\old_render.mp4`), outside any folder.
+    #[serde(default)]
+    pub loose_files: Vec<FileClue>,
 }
 
 /// Hierarchical AI decision per inspected folder.

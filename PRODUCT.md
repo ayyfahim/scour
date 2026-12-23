@@ -111,8 +111,11 @@ scour/
 │   │   ├── src/fingerprints.rs      # Layer 2 byte-verified cache & dev/game artifact detectors
 │   │   ├── src/orphans.rs           # Layer 4 Windows Registry + Program Files AppData orphan detector
 │   │   ├── src/quarantine.rs        # Same-drive _ScourQuarantine, JSON manifest, restore, purge, OneDrive dehydrate
-│   │   ├── src/video.rs             # Tier 1 MP4/MOV box parser, Tier 2 ffmpeg 2x3 contact sheet, Tier 3 cost estimator
+│   │   ├── src/video.rs             # Tier 1 MP4/MOV box parser, Tier 2 ffmpeg 2x3 contact sheet
 │   │   ├── src/ai.rs                # Hierarchical BYOK engine (Gemini / OpenAI / Ollama) + visual video triage
+│   │   ├── src/decision_api.rs      # Gemini + OpenAI Decisions API requests, answers and confidence thresholds
+│   │   ├── src/rulebook.rs          # Rulebook presets + "never touch" names enforced in code
+│   │   ├── src/config.rs            # Saved excluded folders
 │   │   ├── src/secrets.rs           # Windows DPAPI / Unix 0600 BYOK API key store
 │   │   └── tests/safety_eval.rs     # Adversarial AI & cache-trap evaluation benchmark
 │   │
@@ -151,6 +154,6 @@ scour/
   * Reactive search & confidence-tier filtering, proportional size bars, last-touched age labels, and zero-warning QML layout in `scour-ui`.
 
 ### Upcoming Milestones
-1. **Next Windows Dry-Run Benchmark:** Re-run `scripts/scour-dryrun.ps1` `v0.2.0` on real Windows drives to benchmark the single-pass speedup (`timings_ms`) and inspect `top_files` + `[PROTECTED_VAULT_OR_VM]` output.
+1. **Next Windows Dry-Run Benchmark:** Re-run `scripts/scour-dryrun.ps1` `v0.3.0` on real Windows drives to benchmark the single-pass speedup (`timings_ms`) and inspect `top_files` + `[PROTECTED_VAULT_OR_VM]` output.
 2. **Native Windows Media Foundation (`IMFSourceReader`):** Zero-dependency frame extraction fallback for Tier 2 video contact sheets when `ffmpeg` is absent.
 3. **Visual Disk-Usage Treemap & Distribution:** Interactive QML treemap view, expanded 150+ snapshot safety eval benchmark, and SignPath open-source Windows code signing.
