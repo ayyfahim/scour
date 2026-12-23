@@ -179,9 +179,14 @@ fn plain_names(text: &str) -> Vec<String> {
         return split_list(&text[start..]);
     }
 
-    // No "named ..." marker: trust capitalised words, or a very short phrase like "family".
+    // No "named ..." marker: trust capitalised words, or very short phrases like "family".
     let list = split_list(text);
-    let short_phrase = text.split_whitespace().count() <= 2;
+    // After a colon, the same goes for each item: ": wedding, family, tax papers".
+    let short = |t: &str| t.split_whitespace().count() <= 2;
+    let short_phrase = match text.trim_start().strip_prefix(':') {
+        Some(listed) => listed.split([',', '/', '&', ';']).all(short),
+        None => short(text),
+    };
     list.into_iter()
         .filter(|name| {
             short_phrase
@@ -221,6 +226,16 @@ fn split_list(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_lowercase_lists_are_enforced() {
+        assert_eq!(
+            never_touch_words("Never touch: wedding, family, tax papers"),
+            ["wedding", "family", "tax papers"]
+        );
+        assert_eq!(never_touch_words("Never touch wedding, family."), ["wedding", "family"]);
+        assert!(never_touch_words("Never touch things that look important to me").is_empty());
+    }
 
     #[test]
     fn presets_expose_their_hard_keep_names() {

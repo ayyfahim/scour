@@ -13,6 +13,7 @@
 //! - Optional multimodal Tier 2 visual inspection sends only a ~50 KB 2x3 JPEG contact sheet.
 
 use crate::decision_api::{self, DecisionDialect};
+use crate::frames;
 pub use crate::rulebook::{load_rulebook_preset, resolve_rulebook};
 use crate::rulebook::never_touch_words;
 use crate::safety::{find_keep_word, SafetyGuard};
@@ -20,7 +21,6 @@ use crate::types::{
     AiDecision, CleanupCandidate, Confidence, CostBudget, DetectionLayer, FileClue, FolderAction,
     FolderSummary,
 };
-use crate::video;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -705,6 +705,8 @@ pub fn run_visual_video_triage(
     let mut error = None;
     let keep_words = never_touch_words(rulebook);
     let now = Utc::now();
+    let mut unreadable = 0usize;
+    let mut first_unreadable: Option<String> = None;
 
     for clue in videos {
         if guard.check_protected(&clue.path).is_some()
@@ -722,11 +724,12 @@ pub fn run_visual_video_triage(
             .unwrap_or(0);
 
         let user_prompt = format!(
-            "=== USER RULEBOOK ===\n{}\n\n=== VIDEO METADATA ===\nPath: {}\nSize: {}\nUntouched: {} days\nEncoder: {:?}\nCamera: {:?}",
+            "=== USER RULEBOOK ===\n{}\n\n=== VIDEO METADATA ===\nPath: {}\nSize: {}\nUntouched: {} days\nLength and picture size: {}\nEncoder: {:?}\nCamera: {:?}",
             rulebook.trim(),
             anon_path,
             crate::types::format_bytes(clue.size_bytes),
             age_days,
+            clue.video_shape(),
             clue.video_encoder,
             clue.video_camera_maker
         );
@@ -737,16 +740,13 @@ pub fn run_visual_video_triage(
             break;
         }
 
-        let sheet_path =
-            std::env::temp_dir().join(format!("scour_contact_{}.jpg", Uuid::new_v4()));
-        let generated = video::generate_contact_sheet(&clue.path, &sheet_path);
-        let Ok(jpeg_path) = generated else {
-            continue;
-        };
-        let jpeg = std::fs::read(&jpeg_path);
-        let _ = std::fs::remove_file(&jpeg_path);
-        let Ok(jpeg_bytes) = jpeg else {
-            continue;
+        let jpeg_bytes = match frames::contact_sheet_jpeg(&clue.path, clue.video_duration_secs) {
+            Ok(jpeg) => jpeg,
+            Err(err) => {
+                unreadable += 1;
+                first_unreadable.get_or_insert(format!("{err:#}"));
+                continue;
+            }
         };
 
         stats.estimated_usd += call_usd;
@@ -786,6 +786,11 @@ pub fn run_visual_video_triage(
         }
     }
 
+    // Say so instead of quietly reporting "nothing found".
+    if let (None, Some(problem)) = (&error, first_unreadable) {
+        error = Some(format!("{unreadable} video(s) could not be opened. First problem: {problem}"));
+    }
+
     Ok(AiTriageResult {
         candidates,
         stats,
@@ -802,14 +807,23 @@ fn parse_decisions_json(raw: &str) -> Result<Vec<AiDecision>> {
         .trim_end_matches("```")
         .trim();
 
-    if let Ok(env) = serde_json::from_str::<DecisionEnvelope>(trimmed) {
-        return Ok(env.decisions);
-    }
-    if let Ok(arr) = serde_json::from_str::<Vec<AiDecision>>(trimmed) {
-        return Ok(arr);
-    }
-    if let Ok(single) = serde_json::from_str::<AiDecision>(trimmed) {
-        return Ok(vec![single]);
+    // Chatty local models put sentences around the answer, so also try just the JSON part.
+    let inner = trimmed
+        .find(['{', '['])
+        .zip(trimmed.rfind(['}', ']']))
+        .and_then(|(start, end)| trimmed.get(start..=end))
+        .unwrap_or("");
+
+    for text in [trimmed, inner] {
+        if let Ok(env) = serde_json::from_str::<DecisionEnvelope>(text) {
+            return Ok(env.decisions);
+        }
+        if let Ok(arr) = serde_json::from_str::<Vec<AiDecision>>(text) {
+            return Ok(arr);
+        }
+        if let Ok(single) = serde_json::from_str::<AiDecision>(text) {
+            return Ok(vec![single]);
+        }
     }
     bail!("Failed to parse AI JSON response: {}", trimmed);
 }
@@ -817,6 +831,28 @@ fn parse_decisions_json(raw: &str) -> Result<Vec<AiDecision>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_wrapped_in_text_are_read_and_nonsense_is_an_error() {
+        let one = r#"{"anonymized_path":"D:\\A","action":"SKIP","confidence":0.9,"reason":"r"}"#;
+        for ok in [
+            format!("{{\"decisions\":[{one}]}}"),
+            format!("```json\n[{one}]\n```"),
+            one.to_string(),
+            format!("Sure! Here you go:\n{{\"decisions\":[{one}]}}\nHope this helps."),
+        ] {
+            assert_eq!(parse_decisions_json(&ok).unwrap().len(), 1, "{ok}");
+        }
+        for bad in [
+            "",
+            "I would delete everything.",
+            "{\"decisions\":[{\"anonymized_path\":\"D:\\\\A\"",
+            &one.replace("SKIP", "DELETE_NOW"),
+            "}{",
+        ] {
+            assert!(parse_decisions_json(bad).is_err(), "{bad}");
+        }
+    }
 
     struct MockBackend;
     impl AiBackend for MockBackend {
@@ -986,6 +1022,8 @@ mod tests {
             is_cloud_synced: false,
             video_encoder: None,
             video_camera_maker: None,
+            video_duration_secs: None,
+            video_dimensions: None,
         }
     }
 

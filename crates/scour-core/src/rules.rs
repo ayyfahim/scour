@@ -2,14 +2,13 @@
 
 use crate::fingerprints::dir_contains_precious_markers;
 use crate::safety::{is_cache_owner_idle, SafetyGuard};
-use crate::scanner::effective_touch_time;
+use crate::scanner::measure_tree;
 use crate::types::{CleanupCandidate, Confidence, DetectionLayer};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use walkdir::WalkDir;
 
 /// Embedded default Layer 1 Windows cache definitions.
 pub const DEFAULT_WINDOWS_RULES_TOML: &str = include_str!("../../../rules/windows_caches.toml");
@@ -101,7 +100,7 @@ pub fn evaluate_rules(
                 continue;
             }
 
-            let (size_bytes, file_count, newest_touch) = measure_dir_safe(&target);
+            let (size_bytes, file_count, newest_touch) = measure_tree(&target);
             if size_bytes < min_candidate_bytes {
                 continue;
             }
@@ -227,33 +226,6 @@ fn expand_windows_env_vars(input: &str) -> String {
         }
     }
     out
-}
-
-pub fn measure_dir_safe(path: &Path) -> (u64, u64, Option<chrono::DateTime<Utc>>) {
-    if path.is_file() {
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            return (meta.len(), 1, effective_touch_time(&meta));
-        }
-        return (0, 0, None);
-    }
-
-    let mut total = 0u64;
-    let mut count = 0u64;
-    let mut newest: Option<chrono::DateTime<Utc>> = None;
-
-    for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
-        if entry.file_type().is_file() {
-            if let Ok(meta) = entry.metadata() {
-                total = total.saturating_add(meta.len());
-                count += 1;
-                if let Some(t) = effective_touch_time(&meta) {
-                    newest = Some(newest.map_or(t, |cur| cur.max(t)));
-                }
-            }
-        }
-    }
-
-    (total, count, newest)
 }
 
 #[cfg(test)]

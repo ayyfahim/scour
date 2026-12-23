@@ -166,6 +166,108 @@ risk = "rebuildable"
 description = "Downloaded package archives that can be re-fetched on next build."
 
 [[rule]]
+id = "vscode-cache"
+name = "VS Code Cache"
+category = "developer"
+paths = [
+    "%APPDATA%\\Code\\Cache\\Cache_Data",
+    "%APPDATA%\\Code\\Code Cache",
+    "%APPDATA%\\Code\\GPUCache",
+    "%APPDATA%\\Code\\CachedData",
+    "%APPDATA%\\Code\\CachedExtensionVSIXs",
+]
+processes = ["Code"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Rebuildable editor caches. Settings, extensions, unsaved files and edit history are never touched."
+
+[[rule]]
+id = "cursor-cache"
+name = "Cursor Cache"
+category = "developer"
+paths = [
+    "%APPDATA%\\Cursor\\Cache\\Cache_Data",
+    "%APPDATA%\\Cursor\\Code Cache",
+    "%APPDATA%\\Cursor\\GPUCache",
+    "%APPDATA%\\Cursor\\CachedData",
+    "%APPDATA%\\Cursor\\CachedExtensionVSIXs",
+]
+processes = ["Cursor"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Rebuildable editor caches. Settings, extensions, unsaved files and edit history are never touched."
+
+[[rule]]
+id = "windsurf-cache"
+name = "Windsurf Cache"
+category = "developer"
+paths = [
+    "%APPDATA%\\Windsurf\\Cache\\Cache_Data",
+    "%APPDATA%\\Windsurf\\Code Cache",
+    "%APPDATA%\\Windsurf\\GPUCache",
+    "%APPDATA%\\Windsurf\\CachedData",
+    "%APPDATA%\\Windsurf\\CachedExtensionVSIXs",
+]
+processes = ["Windsurf"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Rebuildable editor caches. Settings, extensions, unsaved files and edit history are never touched."
+
+[[rule]]
+id = "steam-web-cache"
+name = "Steam Store & Community Web Cache"
+category = "gaming"
+# Only the cache folders: `htmlcache` itself also holds the Steam login cookies.
+paths = [
+    "%LOCALAPPDATA%\\Steam\\htmlcache\\Cache\\Cache_Data",
+    "%LOCALAPPDATA%\\Steam\\htmlcache\\Code Cache",
+    "%LOCALAPPDATA%\\Steam\\htmlcache\\GPUCache",
+    "%LOCALAPPDATA%\\Steam\\htmlcache\\Default\\Cache\\Cache_Data",
+    "%LOCALAPPDATA%\\Steam\\htmlcache\\Default\\Code Cache",
+    "%LOCALAPPDATA%\\Steam\\htmlcache\\Default\\GPUCache",
+]
+processes = ["steam", "steamwebhelper"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Web pages and pictures cached by Steam. Installed games, saves and the login are never touched."
+
+[[rule]]
+id = "new-teams-webview-cache"
+name = "Microsoft Teams (New) WebView2 Cache"
+category = "apps"
+paths = [
+    "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\EBWebView\\*\\Cache\\Cache_Data",
+    "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\EBWebView\\*\\Code Cache",
+    "%LOCALAPPDATA%\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache\\Microsoft\\MSTeams\\EBWebView\\*\\GPUCache",
+]
+processes = ["ms-teams"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Embedded web cache of the new Teams app. Chats and sign-in are never touched."
+
+[[rule]]
+id = "cargo-pnpm-package-caches"
+name = "Rust Cargo & pnpm Package Caches"
+category = "developer"
+paths = [
+    "%USERPROFILE%\\.cargo\\registry\\cache",
+    "%USERPROFILE%\\.cargo\\registry\\src",
+    "%LOCALAPPDATA%\\pnpm-cache",
+    # Only the file store: newer pnpm versions link projects to the `links` folder next to it.
+    "%LOCALAPPDATA%\\pnpm\\store\\*\\files",
+]
+processes = ["cargo", "rustc", "rust-analyzer", "pnpm", "node"]
+min_age_days = 14
+default_selected = false
+risk = "rebuildable"
+description = "Downloaded packages that are fetched again on the next build."
+
+[[rule]]
 id = "gpu-shader-caches"
 name = "DirectX / NVIDIA / AMD / Intel Shader Caches"
 category = "gpu"

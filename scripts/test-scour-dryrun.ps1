@@ -29,6 +29,14 @@ foreach ($app in @("AppOne", "AppTwo")) {
 MakeFile "$local\Mozilla\Firefox\Profiles\ab.default\cache2\entries\e1" (2*$MB) 5
 MakeFile "$local\Mozilla\Firefox\Profiles\ab.default\storage\s1" (2*$MB) 5
 [void][IO.Directory]::CreateDirectory("$fx\AppData\Roaming")
+$roaming = "$fx\AppData\Roaming"
+MakeFile "$roaming\Code\CachedData\v1\main.code" (2*$MB) 5
+MakeFile "$roaming\Code\User\History\h1\e1" (2*$MB) 5
+MakeFile "$local\Steam\htmlcache\Default\Cache\Cache_Data\f_0001" (2*$MB) 5
+MakeFile "$local\Steam\htmlcache\Default\Network\Cookies" (2*$MB) 5
+$teams = "$local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView"
+MakeFile "$teams\WV2Profile_tfw\Code Cache\js\x" (2*$MB) 5
+MakeFile "$teams\WV2Profile_tfw\IndexedDB\chat" (2*$MB) 5
 $m = "$fx\Media"
 MakeFile "$m\ep12_final.mp4" (3*$MB) 90
 MakeFile "$m\thumbnail.png" 100 90
@@ -38,6 +46,17 @@ MakeFile "$m\Family_2019\kids.mp4" (4*$MB) 400
 MakeFile "$m\Mixed\Backup\b.zip" (2*$MB) 400
 MakeFile "$m\Mixed\render_old\r.mov" (2*$MB) 400
 MakeFile "$m\Secret\s.mp4" (2*$MB) 400
+# One 6 MB file under two names must count once
+MakeFile "$m\Twins\a.bin" (6*$MB) 90
+& cmd.exe /c mklink /H "$m\Twins\b.bin" "$m\Twins\a.bin" | Out-Null
+# Real two-second clips, padded to count as big files
+$clips = Join-Path $PSScriptRoot "..\crates\scour-core\tests\fixtures"
+foreach ($ext in @("mp4", "mkv")) {
+    $clip = "$m\Clips\2024_01.$ext"
+    [void][IO.Directory]::CreateDirectory("$m\Clips")
+    [IO.File]::Copy("$clips\clip.$ext", $clip)
+    $f = [IO.File]::Open($clip, [IO.FileMode]::Open); $f.SetLength(2*$MB); $f.Close()
+}
 
 $env:TEMP = "$local\Temp"; $env:LOCALAPPDATA = $local; $env:APPDATA = "$fx\AppData\Roaming"
 $global:sent = New-Object System.Collections.ArrayList
@@ -62,7 +81,7 @@ function global:Invoke-RestMethod {
 }
 $out = Join-Path $Work "report.json"
 $rb = Join-Path $Work "rules.md"
-[IO.File]::WriteAllText($rb, "Clean old YouTube videos.`nNever touch folders named Family/Backup.")
+[IO.File]::WriteAllText($rb, "Clean old YouTube videos.`nNever touch: family, backup")
 & $Script -Paths $m -Exclude "$m\Secret,$local\AppTwo" -MinFolderMB 1 -MinCandidateMB 1 -NoPrompt -RunAi -ApiKey "test-key" -Rulebook $rb -OutputPath $out | Out-Null
 $raw = [IO.File]::ReadAllText($out)
 $r = $raw | ConvertFrom-Json
@@ -75,6 +94,15 @@ $l2 = @($r.layer2_structural_fingerprints | ForEach-Object { $_.anonymized_path 
 Check "exclude: AppData cache honoured" ((@($l2 -like "*AppOne*").Count -eq 1) -and (@($l2 -like "*AppTwo*").Count -eq 0))
 Check "temp: fresh/repo/Temp itself not offered" (@($l1 | Where-Object { $_ -like "*fresh" -or $_ -like "*repo" -or $_ -like "*\Temp" }).Count -eq 0)
 Check "firefox cache2 only" ((@($l1 -like "*Firefox*").Count -eq 1) -and (@($l1 -like "*cache2").Count -eq 1))
+Check "vs code: cache only" ((@($l1 -like "*\Code\CachedData").Count -eq 1) -and (@($l1 -like "*\Code\User*").Count -eq 0))
+Check "steam: web cache only, never the login" ((@($l1 -like "*htmlcache*").Count -eq 1) -and (@($l1 -like "*htmlcache\Default\Cache\Cache_Data").Count -eq 1))
+Check "teams: cache in every profile, never chats" ((@($l1 -like "*EBWebView*").Count -eq 1) -and (@($l1 -like "*WV2Profile_tfw\Code Cache").Count -eq 1))
+$twins = @($r.top_folder_summaries | Where-Object { $_.anonymized_path.EndsWith("Twins") })
+Check "hard links: counted once" ($twins.Count -eq 1 -and $twins[0].total_size_bytes -eq 6*$MB -and $r.scan_stats.deduplicated_hardlinks -eq 1)
+foreach ($ext in @("mp4", "mkv")) {
+    $v = @($r.tier1_video_probes | Where-Object { $_.anonymized_path.EndsWith("2024_01.$ext") })
+    Check "video: $ext length and size" ($v.Count -eq 1 -and [Math]::Abs($v[0].duration_secs - 2) -lt 0.2 -and $v[0].width -eq 160 -and $v[0].height -eq 120)
+}
 $ai = @($r.ai_triage_preview)
 $ai | ForEach-Object { Write-Host ("{0} {1} {2} | {3}" -f $_.action, $_.kind, ($_.anonymized_path -split "Media")[-1], $_.reason) }
 function Act($end) { $h = @($ai | Where-Object { $_.anonymized_path.EndsWith($end) }); if ($h.Count) { $h[0].action } else { "" } }

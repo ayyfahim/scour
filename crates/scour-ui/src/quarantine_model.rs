@@ -1,11 +1,12 @@
-//! `QAbstractListModel` for inspecting, restoring, and purging same-drive Quarantine entries.
+//! `QAbstractListModel` for inspecting, restoring, and purging Quarantine entries on every drive.
 
 use core::pin::Pin;
-use cxx_qt::CxxQtType;
+use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
 use scour_core::quarantine::QuarantineEntry;
 use scour_core::types::format_bytes;
 use scour_core::ScourEngine;
+use chrono::Utc;
 use std::path::PathBuf;
 
 const ROLE_ENTRY_ID: i32 = 256;
@@ -33,6 +34,8 @@ pub mod qobject {
         type QHash_i32_QByteArray = cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray>;
     }
 
+    impl cxx_qt::Threading for QuarantineModel {}
+
     #[auto_cxx_name]
     unsafe extern "RustQt" {
         #[qobject]
@@ -42,6 +45,7 @@ pub mod qobject {
         #[qproperty(QString, quarantine_total_text)]
         #[qproperty(QString, status_message)]
         #[qproperty(i32, entry_count)]
+        #[qproperty(bool, busy)]
         type QuarantineModel = super::QuarantineModelRust;
 
         #[cxx_override]
@@ -60,13 +64,20 @@ pub mod qobject {
         fn end_reset_model(self: Pin<&mut Self>);
 
         #[qinvokable]
-        fn refresh_for_path(self: Pin<&mut Self>, sample_path: &QString);
+        fn refresh(self: Pin<&mut Self>);
 
         #[qinvokable]
         fn restore_row(self: Pin<&mut Self>, row: i32);
 
         #[qinvokable]
         fn purge_row(self: Pin<&mut Self>, row: i32);
+
+        /// How many items have been in Quarantine for at least `days` days.
+        #[qinvokable]
+        fn count_older_than(&self, days: i32) -> i32;
+
+        #[qinvokable]
+        fn purge_older_than(self: Pin<&mut Self>, days: i32);
     }
 }
 
@@ -75,25 +86,55 @@ pub struct QuarantineModelRust {
     quarantine_total_text: QString,
     status_message: QString,
     entry_count: i32,
-    q_root: PathBuf,
-    entries: Vec<QuarantineEntry>,
+    busy: bool,
+    /// Each entry with the Quarantine folder it is in (every drive has its own).
+    entries: Vec<(PathBuf, QuarantineEntry)>,
+}
+
+/// Everything in Quarantine on all drives, plus a note about any undo list that cannot be read.
+fn list_all() -> (Vec<(PathBuf, QuarantineEntry)>, Option<String>) {
+    let quarantine = ScourEngine::default().quarantine;
+    let mut entries = Vec::new();
+    let mut problem = None;
+    for root in quarantine.existing_roots() {
+        match quarantine.list_entries(&root) {
+            Ok(list) => entries.extend(list.into_iter().map(|e| (root.clone(), e))),
+            Err(err) => {
+                problem = Some(format!(
+                    "The undo list in {} cannot be read ({err:#}). Your files are still in that folder.",
+                    root.display()
+                ));
+            }
+        }
+    }
+    entries.sort_by(|a, b| b.1.quarantined_at.cmp(&a.1.quarantined_at));
+    (entries, problem)
+}
+
+fn describe(entries: &[(PathBuf, QuarantineEntry)]) -> (String, String) {
+    let mut roots: Vec<String> = entries.iter().map(|(r, _)| r.display().to_string()).collect();
+    roots.sort();
+    roots.dedup();
+    let roots = if roots.is_empty() {
+        "Nothing in Quarantine".to_string()
+    } else {
+        roots.join(", ")
+    };
+    (roots, format_bytes(entries.iter().map(|(_, e)| e.size_bytes).sum()))
 }
 
 impl Default for QuarantineModelRust {
     fn default() -> Self {
-        let engine = ScourEngine::default();
-        let sample = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let q_root = engine.quarantine_root_for(&sample);
-        let entries = engine.quarantine.list_entries(&q_root).unwrap_or_default();
-        let total: u64 = entries.iter().map(|e| e.size_bytes).sum();
-        let count = entries.len() as i32;
-
+        let (entries, problem) = list_all();
+        let (roots, total) = describe(&entries);
+        let status = problem
+            .unwrap_or_else(|| "Items in Quarantine can be restored in one click.".to_string());
         Self {
-            quarantine_root_text: QString::from(q_root.to_string_lossy().as_ref()),
-            quarantine_total_text: QString::from(&format_bytes(total)),
-            status_message: QString::from("Items in Quarantine can be restored in one click."),
-            entry_count: count,
-            q_root,
+            quarantine_root_text: QString::from(&roots),
+            quarantine_total_text: QString::from(&total),
+            status_message: QString::from(&status),
+            entry_count: entries.len() as i32,
+            busy: false,
             entries,
         }
     }
@@ -105,7 +146,7 @@ impl qobject::QuarantineModel {
     }
 
     fn data(&self, index: &QModelIndex, role: i32) -> QVariant {
-        let Some(entry) = self.entries.get(index.row() as usize) else {
+        let Some((_, entry)) = self.entries.get(index.row() as usize) else {
             return QVariant::default();
         };
         match role {
@@ -132,71 +173,104 @@ impl qobject::QuarantineModel {
         roles
     }
 
-    fn refresh_for_path(mut self: Pin<&mut Self>, sample_path: &QString) {
-        let engine = ScourEngine::default();
-        let sample = PathBuf::from(sample_path.to_string());
-        let q_root = engine.quarantine_root_for(&sample);
-        let entries = engine.quarantine.list_entries(&q_root).unwrap_or_default();
-        let total: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    fn refresh(mut self: Pin<&mut Self>) {
+        let (entries, problem) = list_all();
+        let (roots, total) = describe(&entries);
         let count = entries.len() as i32;
 
         self.as_mut().begin_reset_model();
-        {
-            let mut rust = self.as_mut().rust_mut();
-            rust.q_root = q_root.clone();
-            rust.entries = entries;
-        }
+        self.as_mut().rust_mut().entries = entries;
         self.as_mut().end_reset_model();
 
-        self.as_mut()
-            .set_quarantine_root_text(QString::from(q_root.to_string_lossy().as_ref()));
-        self.as_mut()
-            .set_quarantine_total_text(QString::from(&format_bytes(total)));
+        self.as_mut().set_quarantine_root_text(QString::from(&roots));
+        self.as_mut().set_quarantine_total_text(QString::from(&total));
         self.as_mut().set_entry_count(count);
-    }
-
-    fn restore_row(mut self: Pin<&mut Self>, row: i32) {
-        let Some(entry) = self.entries.get(row as usize).cloned() else {
-            return;
-        };
-        let q_root = self.q_root.clone();
-        let engine = ScourEngine::default();
-        match engine.quarantine.restore_entry(&q_root, &entry.id) {
-            Ok(restored) => {
-                self.as_mut().set_status_message(QString::from(&format!(
-                    "Restored {}",
-                    restored.display()
-                )));
-                let path_q = QString::from(entry.original_path.to_string_lossy().as_ref());
-                self.as_mut().refresh_for_path(&path_q);
-            }
-            Err(err) => {
-                self.as_mut()
-                    .set_status_message(QString::from(&format!("Restore failed: {err}")));
-            }
+        if let Some(problem) = problem {
+            self.as_mut().set_status_message(QString::from(&problem));
         }
     }
 
-    fn purge_row(mut self: Pin<&mut Self>, row: i32) {
-        let Some(entry) = self.entries.get(row as usize).cloned() else {
+    fn restore_row(self: Pin<&mut Self>, row: i32) {
+        let Some((root, entry)) = self.entry_at(row) else {
             return;
         };
-        let q_root = self.q_root.clone();
-        let engine = ScourEngine::default();
-        match engine.quarantine.purge_entry(&q_root, &entry.id) {
-            Ok(freed) => {
-                self.as_mut().set_status_message(QString::from(&format!(
-                    "Permanently purged {} ({})",
+        self.run_in_background(move || {
+            match ScourEngine::default().quarantine.restore_entry(&root, &entry.id) {
+                Ok(restored) => format!("Restored {}", restored.display()),
+                Err(err) => format!("Restore failed: {err:#}"),
+            }
+        });
+    }
+
+    fn purge_row(self: Pin<&mut Self>, row: i32) {
+        let Some((root, entry)) = self.entry_at(row) else {
+            return;
+        };
+        self.run_in_background(move || {
+            match ScourEngine::default().quarantine.purge_entry(&root, &entry.id) {
+                Ok(freed) => format!(
+                    "Permanently deleted {} ({})",
                     entry.original_path.display(),
                     format_bytes(freed)
-                )));
-                let path_q = QString::from(entry.original_path.to_string_lossy().as_ref());
-                self.as_mut().refresh_for_path(&path_q);
+                ),
+                Err(err) => format!("Delete failed: {err:#}"),
             }
-            Err(err) => {
-                self.as_mut()
-                    .set_status_message(QString::from(&format!("Purge failed: {err}")));
-            }
+        });
+    }
+
+    fn count_older_than(&self, days: i32) -> i32 {
+        let now = Utc::now();
+        self.entries
+            .iter()
+            .filter(|(_, e)| (now - e.quarantined_at).num_days() >= i64::from(days))
+            .count() as i32
+    }
+
+    fn purge_older_than(self: Pin<&mut Self>, days: i32) {
+        if days < 1 {
+            return;
         }
+        self.run_in_background(move || {
+            let quarantine = ScourEngine::default().quarantine;
+            let (mut items, mut freed, mut problems) = (0, 0u64, Vec::new());
+            for root in quarantine.existing_roots() {
+                match quarantine.purge_older_than(&root, i64::from(days)) {
+                    Ok((count, bytes)) => {
+                        items += count;
+                        freed += bytes;
+                    }
+                    Err(err) => problems.push(format!("{err:#}")),
+                }
+            }
+            let mut text = format!(
+                "Permanently deleted {items} item(s) older than {days} days ({}).",
+                format_bytes(freed)
+            );
+            if !problems.is_empty() {
+                text.push_str(&format!(" Problems: {}", problems.join("; ")));
+            }
+            text
+        });
+    }
+
+    fn entry_at(&self, row: i32) -> Option<(PathBuf, QuarantineEntry)> {
+        self.entries.get(usize::try_from(row).ok()?).cloned()
+    }
+
+    /// Deleting many gigabytes takes a while, so the window must not wait for it.
+    fn run_in_background(mut self: Pin<&mut Self>, job: impl FnOnce() -> String + Send + 'static) {
+        if *self.busy() {
+            return;
+        }
+        self.as_mut().set_busy(true);
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let message = job();
+            let _ = qt_thread.queue(move |mut qobj| {
+                qobj.as_mut().set_busy(false);
+                qobj.as_mut().set_status_message(QString::from(&message));
+                qobj.as_mut().refresh();
+            });
+        });
     }
 }

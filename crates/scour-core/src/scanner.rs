@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
+use walkdir::WalkDir;
 
 // Win32 attribute and reparse tag constants (kept cross-platform so tests document them everywhere).
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -218,12 +219,16 @@ fn large_file_clue(
         is_cloud_synced,
         video_encoder: None,
         video_camera_maker: None,
+        video_duration_secs: None,
+        video_dimensions: None,
         extension,
     };
     if VIDEO_EXTENSIONS.contains(&clue.extension.as_str()) {
         if let Ok(vmeta) = video::probe_container_metadata(path) {
             clue.video_encoder = vmeta.encoder;
             clue.video_camera_maker = vmeta.camera_maker;
+            clue.video_duration_secs = vmeta.duration_secs;
+            clue.video_dimensions = vmeta.dimensions;
         }
     }
     clue
@@ -478,6 +483,38 @@ fn walk_dir(
     Some(summary)
 }
 
+/// Size, file count and newest touch time of one file or a whole folder.
+///
+/// Counts the same way as the main scan: a file with several hard links is counted once, and
+/// cloud-only placeholders are ignored because they take no space on this PC.
+pub fn measure_tree(path: &Path) -> (u64, u64, Option<DateTime<Utc>>) {
+    let mut total = 0u64;
+    let mut count = 0u64;
+    let mut newest = None;
+    let mut seen_hardlinks: HashSet<FileIdentity> = HashSet::new();
+
+    for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if is_cloud_placeholder(&meta) {
+            continue;
+        }
+        count += 1;
+        newest = max_opt_time(newest, effective_touch_time(&meta));
+        let already_counted = is_multi_linked(&meta)
+            && get_file_identity(entry.path(), &meta).is_some_and(|id| !seen_hardlinks.insert(id));
+        if !already_counted {
+            total = total.saturating_add(meta.len());
+        }
+    }
+
+    (total, count, newest)
+}
+
 /// Computes effective last-touched timestamp as `max(modified, created)` instead of unreliable `atime`.
 pub fn effective_touch_time(meta: &Metadata) -> Option<DateTime<Utc>> {
     let mtime = meta.modified().ok().map(system_time_to_utc);
@@ -661,7 +698,7 @@ fn get_file_identity(path: &Path, meta: &Metadata) -> Option<FileIdentity> {
     }
 }
 
-fn detect_cloud_sync_roots() -> Vec<PathBuf> {
+pub(crate) fn detect_cloud_sync_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
         if let Ok(val) = std::env::var(var) {

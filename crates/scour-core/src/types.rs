@@ -210,9 +210,24 @@ pub struct FileClue {
     /// Optional Tier 1 video container clues (encoder tag, camera maker, dimensions).
     pub video_encoder: Option<String>,
     pub video_camera_maker: Option<String>,
+    #[serde(default)]
+    pub video_duration_secs: Option<f64>,
+    /// Width and height as shown on screen.
+    #[serde(default)]
+    pub video_dimensions: Option<(u32, u32)>,
 }
 
 impl FileClue {
+    /// Length and picture size, such as `12m05s 1920x1080`, or empty when unknown.
+    pub fn video_shape(&self) -> String {
+        let length = self.video_duration_secs.map(|secs| {
+            let secs = secs.round() as u64;
+            format!("{}m{:02}s", secs / 60, secs % 60)
+        });
+        let size = self.video_dimensions.map(|(w, h)| format!("{w}x{h}"));
+        [length, size].into_iter().flatten().collect::<Vec<_>>().join(" ")
+    }
+
     /// Compact 1-line summary for a single large file, in the same shape as a folder line:
     /// `D:\Videos\ep12_final.mp4 — [FILE] 3.10 GB — untouched 90d | enc=FFmpeg / Lavf`
     pub fn to_prompt_line(
@@ -232,6 +247,10 @@ impl FileClue {
         }
         if let Some(ref cam) = self.video_camera_maker {
             line.push_str(&format!(" | cam={cam}"));
+        }
+        let shape = self.video_shape();
+        if !shape.is_empty() {
+            line.push_str(&format!(" | video={shape}"));
         }
         let clues = clue_list(neighbor_clues, &self.name);
         if !clues.is_empty() {
@@ -254,6 +273,10 @@ impl FileClue {
         }
         if let Some(ref cam) = self.video_camera_maker {
             facts.push(format!("filmed on {cam}"));
+        }
+        let shape = self.video_shape();
+        if !shape.is_empty() {
+            facts.push(format!("video {shape}"));
         }
         let clues = clue_list(neighbor_clues, &self.name);
         if !clues.is_empty() {
@@ -324,6 +347,14 @@ pub struct ScanConfig {
     pub min_candidate_bytes: u64,
     /// Minimum days untouched for dev/project build artifacts (`node_modules`, `target`, etc.).
     pub dev_artifact_min_age_days: i64,
+}
+
+impl ScanConfig {
+    /// One limit for "too small to bother the AI with", for folders and single files alike.
+    pub fn set_min_folder_mb(&mut self, mb: u64) {
+        self.min_folder_size_bytes = mb.saturating_mul(1024 * 1024);
+        self.min_large_file_bytes = self.min_folder_size_bytes;
+    }
 }
 
 impl Default for ScanConfig {

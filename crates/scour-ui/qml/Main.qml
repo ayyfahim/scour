@@ -1,5 +1,6 @@
 import QtQuick
-import QtQuick.Controls
+// One fixed look everywhere: the native Windows style ignores our colours.
+import QtQuick.Controls.Fusion
 import QtQuick.Layouts
 import com.scour.app
 
@@ -13,15 +14,64 @@ ApplicationWindow {
     title: "Scour — Safety-First AI Disk Cleaner"
     color: "#0f1117"
 
+    palette {
+        window: "#161922"
+        windowText: "#e2e8f0"
+        base: "#1e2330"
+        alternateBase: "#161922"
+        text: "#f8fafc"
+        placeholderText: "#7c8aa0"
+        button: "#2a3142"
+        buttonText: "#f1f5f9"
+        highlight: "#2563eb"
+        highlightedText: "#ffffff"
+        toolTipBase: "#1e2330"
+        toolTipText: "#f8fafc"
+    }
+
     property int currentTab: 0
+    onCurrentTabChanged: scour.saveSettings()
+    onClosing: scour.saveSettings()
+
+    readonly property var tiers: ({
+        "high_safe": { label: "Safe", color: "#10b981" },
+        "high_ai": { label: "AI Match", color: "#818cf8" },
+        "rebuildable": { label: "Rebuildable", color: "#f59e0b" },
+        "review": { label: "Review", color: "#64748b" }
+    })
 
     ScourController {
         id: scour
-        onQuarantineUpdated: quarantineModel.refreshForPath(scour.scanPath)
+        onQuarantineUpdated: quarantineModel.refresh()
     }
 
     QuarantineModel {
         id: quarantineModel
+    }
+
+    // Deleting for good always asks first.
+    Dialog {
+        id: confirmDialog
+        property string message: ""
+        property var action: null
+
+        function ask(heading, text, onYes) {
+            title = heading
+            message = text
+            action = onYes
+            open()
+        }
+
+        anchors.centerIn: parent
+        width: 460
+        modal: true
+        standardButtons: Dialog.Yes | Dialog.Cancel
+        onAccepted: action()
+
+        contentItem: Label {
+            text: confirmDialog.message
+            wrapMode: Text.Wrap
+        }
     }
 
     RowLayout {
@@ -56,9 +106,10 @@ ApplicationWindow {
                 Repeater {
                     model: [
                         { label: "Scanner & Review", idx: 0 },
+                        { label: "Disk Map", idx: 4 },
                         { label: "AI Rulebook", idx: 1 },
                         { label: "Quarantine (" + quarantineModel.entryCount + ")", idx: 2 },
-                        { label: "BYOK Settings", idx: 3 }
+                        { label: "Settings", idx: 3 }
                     ]
                     delegate: Button {
                         required property var modelData
@@ -68,7 +119,7 @@ ApplicationWindow {
                         onClicked: {
                             root.currentTab = modelData.idx
                             if (modelData.idx === 2) {
-                                quarantineModel.refreshForPath(scour.scanPath)
+                                quarantineModel.refresh()
                             }
                         }
                         background: Rectangle {
@@ -157,13 +208,13 @@ ApplicationWindow {
 
             // Tab Stack
             StackLayout {
+                Layout.margins: 20
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 currentIndex: root.currentTab
 
                 // TAB 0: Scanner & Dry-Run Review
                 ColumnLayout {
-                    Layout.margins: 20
                     spacing: 12
 
                     RowLayout {
@@ -269,6 +320,54 @@ ApplicationWindow {
                                     leftPadding: 12
                                     rightPadding: 12
                                     verticalAlignment: Text.AlignVCenter
+                                }
+                            }
+                        }
+                    }
+
+                    // What can be cleaned, by how sure Scour is. Click a part to show only that.
+                    ColumnLayout {
+                        id: breakdown
+                        readonly property var parts: JSON.parse(scour.breakdownJson)
+                        visible: parts.length > 0
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Row {
+                            id: breakdownBar
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 14
+                            clip: true
+                            Repeater {
+                                model: breakdown.parts
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: breakdownBar.width * modelData.share
+                                    height: breakdownBar.height
+                                    color: root.tiers[modelData.code].color
+                                    TapHandler { onTapped: scour.setConfidenceFilterMode(modelData.code) }
+                                }
+                            }
+                        }
+                        Row {
+                            spacing: 18
+                            Repeater {
+                                model: breakdown.parts
+                                delegate: Row {
+                                    required property var modelData
+                                    spacing: 6
+                                    Rectangle {
+                                        width: 10
+                                        height: 10
+                                        radius: 2
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: root.tiers[modelData.code].color
+                                    }
+                                    Text {
+                                        text: root.tiers[modelData.code].label + ": " + modelData.size + " (" + modelData.items + ")"
+                                        color: "#cbd5e1"
+                                        font.pixelSize: 12
+                                    }
                                 }
                             }
                         }
@@ -444,12 +543,18 @@ ApplicationWindow {
                                                 width: Math.max(6, parent.width * Math.min(1.0, Math.max(0.02, sizeRatio)))
                                                 height: parent.height
                                                 radius: 2
-                                                color: confidenceCode === "high_safe" ? "#10b981"
-                                                     : confidenceCode === "high_ai" ? "#818cf8"
-                                                     : confidenceCode === "rebuildable" ? "#f59e0b"
-                                                     : "#64748b"
+                                                color: root.tiers[confidenceCode].color
                                             }
                                         }
+                                    }
+
+                                    Button {
+                                        visible: cloudSynced && Qt.platform.os === "windows"
+                                        text: "Keep Online Only"
+                                        enabled: !scour.busy
+                                        onClicked: scour.freeCloudSpace(index)
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: "Frees the space on this PC. The OneDrive copy stays."
                                     }
 
                                     Text {
@@ -551,7 +656,6 @@ ApplicationWindow {
 
                 // TAB 1: User AI Rulebook Editor
                 ColumnLayout {
-                    Layout.margins: 20
                     spacing: 12
 
                     RowLayout {
@@ -611,14 +715,13 @@ ApplicationWindow {
 
                 // TAB 2: Same-Drive Quarantine & One-Click Restore
                 ColumnLayout {
-                    Layout.margins: 20
                     spacing: 12
 
                     RowLayout {
                         ColumnLayout {
                             Layout.fillWidth: true
                             Text {
-                                text: "Same-Drive Quarantine (" + quarantineModel.quarantineTotalText + ")"
+                                text: "Quarantine (" + quarantineModel.quarantineTotalText + ")"
                                 color: "#f8fafc"
                                 font.pixelSize: 18
                                 font.bold: true
@@ -627,11 +730,33 @@ ApplicationWindow {
                                 text: quarantineModel.quarantineRootText + " — " + quarantineModel.statusMessage
                                 color: "#94a3b8"
                                 font.pixelSize: 12
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
+                            }
+                        }
+                        BusyIndicator {
+                            visible: quarantineModel.busy
+                            running: visible
+                            Layout.preferredWidth: 24
+                            Layout.preferredHeight: 24
+                        }
+                        Button {
+                            text: "Delete Older Than 30 Days"
+                            enabled: !quarantineModel.busy && quarantineModel.entryCount > 0
+                            onClicked: {
+                                const count = quarantineModel.countOlderThan(30)
+                                if (count === 0) {
+                                    quarantineModel.statusMessage = "Nothing has been in Quarantine for 30 days yet."
+                                    return
+                                }
+                                confirmDialog.ask("Delete for good?",
+                                    count + " item(s) have been in Quarantine for 30 days or more. Delete them permanently? This cannot be undone.",
+                                    () => quarantineModel.purgeOlderThan(30))
                             }
                         }
                         Button {
                             text: "Refresh"
-                            onClicked: quarantineModel.refreshForPath(scour.scanPath)
+                            onClicked: quarantineModel.refresh()
                         }
                     }
 
@@ -680,11 +805,15 @@ ApplicationWindow {
                                 }
                                 Button {
                                     text: "Restore"
+                                    enabled: !quarantineModel.busy
                                     onClicked: quarantineModel.restoreRow(index)
                                 }
                                 Button {
-                                    text: "Purge Forever"
-                                    onClicked: quarantineModel.purgeRow(index)
+                                    text: "Delete Forever"
+                                    enabled: !quarantineModel.busy
+                                    onClicked: confirmDialog.ask("Delete for good?",
+                                        originalPath + " (" + sizeText + ") will be deleted permanently. This cannot be undone.",
+                                        () => quarantineModel.purgeRow(index))
                                 }
                             }
                         }
@@ -693,7 +822,6 @@ ApplicationWindow {
 
                 // TAB 3: BYOK Privacy & Cost Cap Settings
                 ColumnLayout {
-                    Layout.margins: 20
                     spacing: 14
 
                     Text {
@@ -779,6 +907,49 @@ ApplicationWindow {
                             onValueModified: scour.maxApiCalls = value
                         }
 
+                        Text { text: "Hard Cap — Max Spend per Run (USD):"; color: "#cbd5e1" }
+                        SpinBox {
+                            // Whole cents inside, dollars on screen.
+                            from: 1
+                            to: 10000
+                            stepSize: 5
+                            editable: true
+                            value: Math.round(scour.maxUsdBudget * 100)
+                            onValueModified: scour.maxUsdBudget = value / 100
+                            textFromValue: (value) => (value / 100).toFixed(2)
+                            valueFromText: (text) => Math.round(parseFloat(text) * 100) || 1
+                            validator: RegularExpressionValidator { regularExpression: /\d{1,3}(\.\d{0,2})?/ }
+                        }
+
+                        Text { text: "Ignore folders smaller than (MB):"; color: "#cbd5e1" }
+                        SpinBox {
+                            from: 1
+                            to: 100000
+                            stepSize: 10
+                            editable: true
+                            value: scour.minFolderMb
+                            onValueModified: scour.minFolderMb = value
+                        }
+
+                        Text { text: "Hide finds smaller than (KB):"; color: "#cbd5e1" }
+                        SpinBox {
+                            from: 1
+                            to: 10000000
+                            stepSize: 256
+                            editable: true
+                            value: scour.minCandidateKb
+                            onValueModified: scour.minCandidateKb = value
+                        }
+
+                        Text { text: "Build folders count as old after (days):"; color: "#cbd5e1" }
+                        SpinBox {
+                            from: 1
+                            to: 3650
+                            editable: true
+                            value: scour.devMinAgeDays
+                            onValueModified: scour.devMinAgeDays = value
+                        }
+
                         Text {
                             text: "Never scan or send to AI\n(one full folder path per line):"
                             color: "#cbd5e1"
@@ -806,6 +977,92 @@ ApplicationWindow {
                     }
 
                     Item { Layout.fillHeight: true }
+                }
+
+                // TAB 4: Disk Map of the last scan
+                ColumnLayout {
+                    spacing: 12
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        Button {
+                            text: "Up"
+                            enabled: scour.mapFolder !== ""
+                            onClicked: scour.openMapParent(mapArea.aspect)
+                        }
+                        Text {
+                            text: scour.mapFolder !== "" ? scour.mapFolder : "Everything scanned"
+                            color: "#f8fafc"
+                            font.pixelSize: 18
+                            font.bold: true
+                            elide: Text.ElideMiddle
+                            Layout.fillWidth: true
+                        }
+                    }
+                    Text {
+                        text: "Bigger box = more space used, as of the last scan. Click a blue folder to look inside. Grey boxes are files."
+                        color: "#94a3b8"
+                        font.pixelSize: 12
+                    }
+
+                    Item {
+                        id: mapArea
+                        readonly property real aspect: height > 0 ? width / height : 1.6
+                        readonly property var tiles: JSON.parse(scour.mapJson)
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+
+                        // Redraw for the real window shape, once resizing has settled.
+                        onAspectChanged: relayout.restart()
+                        Timer {
+                            id: relayout
+                            interval: 150
+                            onTriggered: scour.openMap(scour.mapFolder, mapArea.aspect)
+                        }
+
+                        Text {
+                            anchors.centerIn: parent
+                            visible: mapArea.tiles.length === 0
+                            text: "Run a scan first, then see here what takes up the space."
+                            color: "#64748b"
+                            font.pixelSize: 14
+                        }
+
+                        Repeater {
+                            model: mapArea.tiles
+                            delegate: Rectangle {
+                                id: mapTile
+                                required property var modelData
+                                readonly property bool canOpen: modelData.folder !== ""
+                                x: modelData.x * mapArea.width
+                                y: modelData.y * mapArea.height
+                                width: modelData.w * mapArea.width
+                                height: modelData.h * mapArea.height
+                                color: !canOpen ? "#334155" : (mapHover.hovered ? "#2563eb" : "#1e3a8a")
+                                border.color: "#0f1117"
+                                border.width: 2
+
+                                Text {
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    visible: mapTile.width > 60 && mapTile.height > 40
+                                    text: mapTile.modelData.label + "\n" + mapTile.modelData.size
+                                    color: "#f8fafc"
+                                    font.pixelSize: 12
+                                    elide: Text.ElideRight
+                                    wrapMode: Text.WrapAnywhere
+                                }
+                                HoverHandler { id: mapHover }
+                                ToolTip.visible: mapHover.hovered
+                                ToolTip.text: mapTile.modelData.label + " (" + mapTile.modelData.size + ")"
+                                TapHandler {
+                                    enabled: mapTile.canOpen
+                                    onTapped: scour.openMap(mapTile.modelData.folder, mapArea.aspect)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

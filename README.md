@@ -9,7 +9,7 @@ It combines deterministic OS/app cache rules and byte-verified structural cache 
 ## Key Safety & Architecture Pillars
 
 1. **Deterministic Rules First, AI Only for Messy Folders:**
-   * **Layer 1 (`rules/windows_caches.toml`):** Community-editable known Windows & app caches (browsers, Discord, Spotify, New Outlook WebView2, dev package managers, optional GPU shader caches) with fail-closed owner-process & lockfile checks.
+   * **Layer 1 (`rules/windows_caches.toml`):** Community-editable known Windows & app caches (browsers, Discord, Spotify, Steam, new Outlook and Teams, VS Code / Cursor / Windsurf, dev package managers, optional GPU shader caches) with fail-closed owner-process & lockfile checks.
    * **Layer 2 (`fingerprints.rs`):** Byte-verified structural fingerprints that detect unknown app caches without guessing by folder name:
      * Universal `CACHEDIR.TAG` (exact 43-byte signature)
      * Chromium / Electron / WebView2 Blockfile (`0xC103CAC3` / `0xC104CAC3`) & SimpleCache (`0xfcfb6d1ba7725c30`)
@@ -29,8 +29,8 @@ It combines deterministic OS/app cache rules and byte-verified structural cache 
    * Moves approved items instantaneously on the same volume to `<Drive>\_ScourQuarantine\` with a JSON undo manifest for one-click restore.
 
 4. **3-Tier Video Inspection (`video.rs`) + BYOK Privacy (`ai.rs`, `secrets.rs`):**
-   * **Tier 1 (Free, pure Rust):** Parses MP4/MOV container headers (skipping `mdat`) to separate editing exports (`Lavf`, Premiere, DaVinci, OBS, CapCut) from phone/camera clips (`Apple`, `Samsung`, GPS tags).
-   * **Tier 2/3 (Opt-in):** Fast-seeks 6 frames locally into a single ~50 KB 2×3 JPEG contact sheet instead of uploading gigabytes of raw video, with an explicit cost estimate before running.
+   * **Tier 1 (Free, pure Rust):** Reads MP4/MOV/MKV headers (skipping the picture data) for length, picture size, and to separate editing exports (`Lavf`, Premiere, DaVinci, OBS, CapCut) from phone/camera clips (`Apple`, `Samsung`, GPS tags).
+   * **Tier 2/3 (Opt-in):** Grabs 6 frames locally (with `ffmpeg`, or the decoder built into Windows) into a single ~50 KB 2×3 JPEG contact sheet instead of uploading gigabytes of raw video, with an explicit cost estimate before running.
    * **Decision models:** Defaults to `gemini-decision-2` (or `gpt-6-luna` on OpenAI), which return a probability per choice instead of free text. Scour also asks separately whether each item looks worth keeping, and only suggests cleanup when both answers agree. Folders and single big files are both covered.
    * **BYOK Privacy:** Direct PC-to-API calls only (Gemini, OpenAI-compatible, or local Ollama), Windows DPAPI encrypted key storage, automatic `%USER%` path anonymization, and hard API-call / USD caps.
 
@@ -51,6 +51,29 @@ Or download both [`scripts/scour-dryrun.ps1`](scripts/scour-dryrun.ps1) and [`sc
 
 ---
 
+The script's report can be checked on any computer with `scour inspect-report scour-dryrun-report.json`. Add `--run-ai` to try your Rulebook on it without scanning again.
+
+---
+
+## Install
+
+Download from the [Releases page](https://github.com/ayyfahim/scour/releases) (once a version has been published):
+
+* **Windows 10/11:** `scour-windows-x64.zip`. Unzip anywhere and double-click `scour-ui.exe`; nothing else needs installing. The files are not signed yet, so Windows may show a "Windows protected your PC" notice.
+* **Linux:** `scour-linux-x64.tar.gz`. The desktop app needs your distribution's Qt 6 QML packages; the `scour` command does not.
+
+`SHA256SUMS.txt` lists the checksums. On Windows, compare with `Get-FileHash scour-windows-x64.zip`.
+
+### Publishing a version
+
+1. Set `version` in the root `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and merge.
+2. Push a matching tag: `git tag v0.1.0 && git push origin v0.1.0`.
+3. The `Release` workflow builds, starts and packs both programs, then prepares a **draft** release. Look it over on GitHub and press Publish.
+
+To only try the packaging, start the `Release` workflow by hand; the files appear on the run's page.
+
+---
+
 ## Documentation
 
 * **[`PRODUCT.md`](PRODUCT.md)** — Full architecture, why we chose Rust + Qt 6/QML (`cxx-qt`), directory map, and active roadmap.
@@ -68,9 +91,9 @@ scour/
 ├── rules/                  # Community TOML cache rules, protected paths & Rulebook presets
 ├── crates/
 │   ├── scour-core/         # 100% UI-agnostic Rust engine (scanner, safety, fingerprints, quarantine, video, AI)
-│   ├── scour-cli/          # Fast CLI (`scour scan`, `scour ai`, `scour quarantine`, `scour key`, `scour inspect-video`)
+│   ├── scour-cli/          # Fast CLI (`scour scan`, `scour ai`, `scour quarantine`, `scour key`, `scour inspect-video`, `scour inspect-report`)
 │   └── scour-ui/           # Native cross-platform Qt 6 / QML desktop GUI powered by KDAB cxx-qt
-└── .github/workflows/ci.yml
+└── .github/workflows/      # ci.yml (tests on every push) and release.yml (downloads)
 ```
 
 ---
@@ -80,7 +103,7 @@ scour/
 ### Prerequisites
 * Rust 1.85+ (`rustup`)
 * For `scour-ui`: Qt 6 (`qt6-base-dev` + `qt6-declarative-dev` on Ubuntu/Linux, or Qt 6 MSVC on Windows) + C++ compiler (`g++`/`clang++` or MSVC 2022)
-* Optional: `ffmpeg` & `ffprobe` on `PATH` for Tier 2 video contact sheets
+* Optional: `ffmpeg` & `ffprobe` on `PATH` for Tier 2 video contact sheets (needed on macOS and Linux; Windows can do without)
 
 ### Commands
 ```bash

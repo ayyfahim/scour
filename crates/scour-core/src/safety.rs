@@ -239,7 +239,10 @@ impl SafetyGuard {
 
         // Extract volume-relative path so `C:\Windows`, `\\?\C:\Windows`, and
         // `\\?\Volume{GUID}\Windows` all normalize to `\windows`.
-        let (vol_prefix, rel_raw) = split_windows_volume_relative(raw)?;
+        // A path that cannot be understood is refused, never waved through.
+        let Some((vol_prefix, rel_raw)) = split_windows_volume_relative(raw) else {
+            return Some(ProtectionReason::EmptyOrInvalid);
+        };
 
         // 2. Refuse NTFS Alternate Data Streams (`:` anywhere after the volume prefix).
         if rel_raw.contains(':') {
@@ -248,7 +251,9 @@ impl SafetyGuard {
 
         // 3. Normalize each path component: strip Win32 trailing dots & spaces
         //    so `C:\Users\Default.` cannot bypass `C:\Users\Default`.
-        let rel = normalize_windows_relative_segments(&rel_raw)?;
+        let Some(rel) = normalize_windows_relative_segments(&rel_raw) else {
+            return Some(ProtectionReason::TraversalSegment);
+        };
         if rel == "\\" {
             return Some(ProtectionReason::VolumeOrProfileRoot);
         }
@@ -674,8 +679,12 @@ fn split_windows_volume_relative(raw: &str) -> Option<(String, String)> {
         return Some((stripped.to_string(), "\\".to_string()));
     }
 
-    // UNC `\\server\share\...`
-    if let Some(unc) = stripped.strip_prefix("\\\\") {
+    // UNC `\\server\share\...`, also written `\\?\UNC\server\share\...`
+    let long_unc = stripped.get(..4).filter(|p| p.eq_ignore_ascii_case("unc\\"));
+    if let Some(unc) = stripped
+        .strip_prefix("\\\\")
+        .or_else(|| long_unc.map(|_| &stripped[4..]))
+    {
         let mut parts = unc.splitn(3, '\\');
         let server = parts.next()?;
         let share = parts.next()?;
