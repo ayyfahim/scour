@@ -336,6 +336,15 @@ function Test-ScourUserExcluded {
     return $false
 }
 
+# True when the folder is excluded, or holds an excluded folder somewhere inside
+function Test-ScourTouchesExclusion {
+    param([string]$FullPath)
+    if (Test-ScourUserExcluded -FullPath $FullPath) { return $true }
+    $n = Get-ComparablePath -PathStr $FullPath
+    foreach ($x in $EXCLUDED_PATHS) { if ($x.StartsWith($n + "\")) { return $true } }
+    return $false
+}
+
 # Mirrors find_keep_word in rulebook.rs/safety.rs
 function Find-KeepWord {
     param([string]$PathStr, [AllowNull()][AllowEmptyCollection()][string[]]$KeepWords)
@@ -386,13 +395,16 @@ function Test-ScourSubtreeBlocked {
     return $false
 }
 
+$PROGRAM_FILE_EXTS = @(".exe", ".dll", ".sys")
+
 function Test-ScourAppDataBlocked {
     param([string]$FullPath)
     $lower = $FullPath.ToLowerInvariant().Replace('/', '\')
     if (-not $lower.Contains("\appdata\")) { return $false }
 
     # Two narrow exceptions: Firefox keeps caches under "Profiles", and leftover installers in
-    # %TEMP% naturally contain .exe/.dll/.db files.
+    # %TEMP% naturally contain .exe/.dll/.sys files
+    # (databases, keys and saves stay protected there, at any depth).
     $isFirefoxCache = ((Get-ComparablePath -PathStr $FullPath) -match '\\mozilla\\firefox\\profiles\\[^\\]+\\(cache2|startupcache)(\\|$)')
     $isTempChild = Test-UserTempChild -FullPath $FullPath
 
@@ -405,20 +417,31 @@ function Test-ScourAppDataBlocked {
     }
 
     $ext = [System.IO.Path]::GetExtension($FullPath)
-    if ((-not $isTempChild) -and -not [string]::IsNullOrEmpty($ext) -and $APPDATA_NEVER_TOUCH_EXTS.Contains($ext)) {
+    if (-not [string]::IsNullOrEmpty($ext) -and $APPDATA_NEVER_TOUCH_EXTS.Contains($ext) -and -not ($isTempChild -and $PROGRAM_FILE_EXTS -contains $ext)) {
         return $true
     }
 
     # If directory, check immediate children for installed .exe/.dll or protected DBs/saves
     try {
-        if ([System.IO.Directory]::Exists($FullPath)) {
+        if ($isTempChild -and [System.IO.Directory]::Exists($FullPath)) {
+            $stack = New-Object 'System.Collections.Generic.Stack[string]'
+            $stack.Push($FullPath)
+            while ($stack.Count -gt 0) {
+                $di = New-Object System.IO.DirectoryInfo($stack.Pop())
+                foreach ($child in $di.EnumerateFileSystemInfos()) {
+                    if ($APPDATA_NEVER_TOUCH_NAMES.Contains($child.Name)) { return $true }
+                    if ($APPDATA_NEVER_TOUCH_EXTS.Contains($child.Extension) -and -not ($PROGRAM_FILE_EXTS -contains $child.Extension)) { return $true }
+                    if (($child -is [System.IO.DirectoryInfo]) -and ([int]$child.Attributes -band $ATTR_REPARSE_POINT) -eq 0) { $stack.Push($child.FullName) }
+                }
+            }
+        } elseif ([System.IO.Directory]::Exists($FullPath)) {
             $di = New-Object System.IO.DirectoryInfo($FullPath)
             $checked = 0
             foreach ($child in $di.EnumerateFileSystemInfos()) {
                 $checked++
                 if ($checked -gt 256) { break }
                 if ($APPDATA_NEVER_TOUCH_NAMES.Contains($child.Name)) { return $true }
-                if ((-not $isTempChild) -and -not ($child -is [System.IO.DirectoryInfo])) {
+                if (-not ($child -is [System.IO.DirectoryInfo])) {
                     if ($APPDATA_NEVER_TOUCH_EXTS.Contains($child.Extension)) { return $true }
                 }
             }
@@ -1069,7 +1092,8 @@ function Invoke-Layer4OrphanAppData {
                 if (([int]$sub.Attributes -band $ATTR_REPARSE_POINT) -ne 0) { continue }
                 if (Test-ScourProtectedPath -RawPath $sub.FullName) { continue }
                 if (Test-ScourAppDataBlocked -FullPath $sub.FullName) { continue }
-                if (Test-ScourPreciousVault -FullPath $sub.FullName) { continue }
+                if (Test-ScourSubtreeBlocked -FullPath $sub.FullName -KeepWords @()) { continue }
+                if (Test-ScourUserExcluded -FullPath $sub.FullName) { continue }
                 if ($BUILTIN_VENDOR_IGNORE.Contains($sub.Name)) { continue }
 
                 $norm = ([regex]::Replace($sub.Name, "[^a-zA-Z0-9]", "")).ToLowerInvariant()
@@ -1123,6 +1147,7 @@ function Inspect-DirFingerprints {
         [bool]$SkipDumpEnum = $false
     )
     if (Test-ScourProtectedPath -RawPath $DirPath) { return $false }
+    if (Test-ScourTouchesExclusion -FullPath $DirPath) { return $false }
     if (Test-ScourPreciousVault -FullPath $DirPath) { return $false }
     foreach ($c in $ClaimedSet) {
         if ($DirPath.StartsWith($c, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
@@ -1342,6 +1367,7 @@ function Inspect-DirFingerprints {
 # ==============================================================================
 function Test-FastPrunableCacheDir {
     param([string]$DirPath, [string]$LeafName, [string]$ParentPath)
+    if (Test-ScourTouchesExclusion -FullPath $DirPath) { return $false }
     if (Test-ScourPreciousVault -FullPath $DirPath) { return $false }
 
     # Byte-verified Chromium cache or valid CACHEDIR.TAG (O(1) stat + header read)

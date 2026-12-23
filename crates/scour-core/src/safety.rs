@@ -306,7 +306,8 @@ impl SafetyGuard {
 
         // Two narrow exceptions, both limited to one exact location:
         // - Firefox keeps rebuildable caches under a folder called `Profiles`.
-        // - Leftover installers in `%TEMP%` naturally contain `.exe`/`.dll`/`.db` files.
+        // - Leftover installers in `%TEMP%` naturally contain `.exe`/`.dll`/`.sys` files.
+        //   Databases, keys and saves stay protected there, at any depth.
         let is_firefox_cache = is_firefox_cache_path(&comparable_path(path));
         let is_temp_child = self.is_user_temp_child(path);
 
@@ -324,7 +325,8 @@ impl SafetyGuard {
         // Check file extension if this is a file.
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext_lower = ext.to_lowercase();
-            if !is_temp_child && self.appdata_blocked_exts.contains(&ext_lower) {
+            let waived = is_temp_child && is_program_file_ext(&ext_lower);
+            if !waived && self.appdata_blocked_exts.contains(&ext_lower) {
                 return Some(ProtectionReason::AppDataNeverTouchExtension(ext_lower));
             }
         }
@@ -332,15 +334,28 @@ impl SafetyGuard {
         // If this is a directory on disk, verify it does not directly contain installed `.exe`/`.dll`
         // or protected SQLite/key/save files (top-level inspection so we never delete an app install
         // living in `%LocalAppData%\Programs` or `%LocalAppData%\<App>`).
-        if path.is_dir() {
+        if is_temp_child && path.is_dir() {
+            for entry in WalkDir::new(path).min_depth(1).follow_links(false) {
+                let Ok(entry) = entry else {
+                    return Some(ProtectionReason::UnreadableContents);
+                };
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if self.appdata_blocked_names.contains(&name) {
+                    return Some(ProtectionReason::AppDataNeverTouchName(name));
+                }
+                if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
+                    let ext_l = ext.to_lowercase();
+                    if !is_program_file_ext(&ext_l) && self.appdata_blocked_exts.contains(&ext_l) {
+                        return Some(ProtectionReason::AppDataNeverTouchExtension(ext_l));
+                    }
+                }
+            }
+        } else if path.is_dir() {
             if let Ok(read_dir) = std::fs::read_dir(path) {
                 for entry in read_dir.flatten().take(256) {
                     let fname = entry.file_name().to_string_lossy().to_lowercase();
                     if self.appdata_blocked_names.contains(&fname) {
                         return Some(ProtectionReason::AppDataNeverTouchName(fname));
-                    }
-                    if is_temp_child {
-                        continue;
                     }
                     if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
                         let ext_l = ext.to_lowercase();
@@ -404,17 +419,20 @@ impl SafetyGuard {
         None
     }
 
+    /// True if a folder the user excluded is this path, or sits anywhere inside it.
+    pub fn contains_user_exclusion(&self, path: &Path) -> bool {
+        self.user_exclusions
+            .iter()
+            .any(|excl| is_at_or_below_path(excl, path))
+    }
+
     /// Full-depth check used right before a whole folder is suggested by the AI or moved.
     ///
     /// Moving a folder moves everything inside it, so this looks all the way down for excluded
     /// folders, VM disks / vaults, and the Rulebook's "never touch" words. Anything unreadable
     /// counts as unsafe. Paths that do not exist only get the name checks.
     pub fn check_subtree(&self, path: &Path, keep_words: &[String]) -> Option<ProtectionReason> {
-        if self
-            .user_exclusions
-            .iter()
-            .any(|excl| is_at_or_below_path(excl, path))
-        {
+        if self.contains_user_exclusion(path) {
             return Some(ProtectionReason::ContainsUserExclusion);
         }
         // Match against the masked path, so a username like "Family" does not protect everything.
@@ -772,6 +790,11 @@ pub fn is_at_or_below_path(candidate: &Path, root: &Path) -> bool {
     let ca = comparable_path(candidate);
     let ra = comparable_path(root);
     !ra.is_empty() && (ca == ra || ca.starts_with(&format!("{}\\", ra)))
+}
+
+/// Program files are normal leftovers of installers in `%TEMP%`.
+fn is_program_file_ext(ext: &str) -> bool {
+    matches!(ext, "exe" | "dll" | "sys")
 }
 
 #[cfg(test)]

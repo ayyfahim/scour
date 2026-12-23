@@ -20,6 +20,12 @@ MakeFile "$local\Temp\fresh\new.bin" (2*$MB) 0
 MakeFile "$local\Temp\repo\.git\config" 10 20
 MakeFile "$local\Temp\repo\big.bin" (2*$MB) 20
 MakeFile "$local\Temp\single.db" (2*$MB) 20
+MakeFile "$local\Temp\single.log" (2*$MB) 20
+MakeFile "$local\Temp\deep\a\b\c\cert.pfx" (2*$MB) 20
+foreach ($app in @("AppOne", "AppTwo")) {
+    MakeFile "$local\$app\cc\data.bin" (2*$MB) 40
+    [IO.File]::WriteAllText("$local\$app\cc\CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55")
+}
 MakeFile "$local\Mozilla\Firefox\Profiles\ab.default\cache2\entries\e1" (2*$MB) 5
 MakeFile "$local\Mozilla\Firefox\Profiles\ab.default\storage\s1" (2*$MB) 5
 [void][IO.Directory]::CreateDirectory("$fx\AppData\Roaming")
@@ -57,13 +63,16 @@ function global:Invoke-RestMethod {
 $out = Join-Path $Work "report.json"
 $rb = Join-Path $Work "rules.md"
 [IO.File]::WriteAllText($rb, "Clean old YouTube videos.`nNever touch folders named Family/Backup.")
-& $Script -Paths $m -Exclude "$m\Secret" -MinFolderMB 1 -MinCandidateMB 1 -NoPrompt -RunAi -ApiKey "test-key" -Rulebook $rb -OutputPath $out | Out-Null
+& $Script -Paths $m -Exclude "$m\Secret,$local\AppTwo" -MinFolderMB 1 -MinCandidateMB 1 -NoPrompt -RunAi -ApiKey "test-key" -Rulebook $rb -OutputPath $out | Out-Null
 $raw = [IO.File]::ReadAllText($out)
 $r = $raw | ConvertFrom-Json
 $l1 = @($r.layer1_known_rules | ForEach-Object { $_.anonymized_path })
 Write-Host ($l1 -join "`n")
 Check "temp: old installer offered" (@($l1 -like "*old_installer").Count -eq 1)
-Check "temp: single db file offered" (@($l1 -like "*single.db").Count -eq 1)
+Check "temp: single log file offered" (@($l1 -like "*single.log").Count -eq 1)
+Check "temp: database and deep key never offered" (@($l1 | Where-Object { $_ -like "*single.db" -or $_ -like "*\deep" }).Count -eq 0)
+$l2 = @($r.layer2_structural_fingerprints | ForEach-Object { $_.anonymized_path })
+Check "exclude: AppData cache honoured" ((@($l2 -like "*AppOne*").Count -eq 1) -and (@($l2 -like "*AppTwo*").Count -eq 0))
 Check "temp: fresh/repo/Temp itself not offered" (@($l1 | Where-Object { $_ -like "*fresh" -or $_ -like "*repo" -or $_ -like "*\Temp" }).Count -eq 0)
 Check "firefox cache2 only" ((@($l1 -like "*Firefox*").Count -eq 1) -and (@($l1 -like "*cache2").Count -eq 1))
 $ai = @($r.ai_triage_preview)
@@ -76,7 +85,7 @@ Check "ai: parent with Backup blocked" ((Act "Mixed") -eq "BLOCKED_BY_SAFETY")
 Check "ai: sibling of Backup offered" ((Act "render_old") -eq "SUGGEST_CLEANUP")
 $all = ($global:sent | ForEach-Object { $_.Text }) -join "`n"
 $items = ([regex]::Matches($all, 'Item \d+: .*?(?= -- )') | ForEach-Object { $_.Value }) -join "`n"
-Check "privacy: Family, Backup, excluded never sent" (-not ($items -match "Family_2019|\\Backup|Secret") -and -not $all.Contains("Secret"))
+Check "privacy: Family, Backup, excluded never sent as items" (-not ($items -match "Family_2019|\\Backup|Secret") -and -not $all.Contains("Secret"))
 Check "privacy: username never sent or reported" (-not ($all.ToLower().Contains("\\" + $env:USERNAME.ToLower())) -and -not $raw.ToLower().Contains("\\" + $env:USERNAME.ToLower()))
 Check "key in header, not url" ($global:sent[0].Key -eq "test-key" -and -not $global:sent[0].Uri.Contains("key="))
 Check "endpoint" ($global:sent[0].Uri.EndsWith("/v1beta/decisions"))

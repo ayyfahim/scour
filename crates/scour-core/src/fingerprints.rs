@@ -50,7 +50,10 @@ pub fn detect_structural_caches(
     let now = Utc::now();
 
     for dir in dirs {
-        if guard.check_protected(dir).is_some() || guard.check_precious_vault(dir).is_some() {
+        if guard.check_protected(dir).is_some()
+            || guard.contains_user_exclusion(dir)
+            || guard.check_precious_vault(dir).is_some()
+        {
             continue;
         }
         if is_under_claimed(dir, &claimed_roots) {

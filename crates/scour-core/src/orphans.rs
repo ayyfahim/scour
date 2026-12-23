@@ -241,7 +241,7 @@ pub fn detect_orphan_appdata_folders(
             }
             if guard.check_protected(&path).is_some()
                 || guard.check_appdata_guard(&path).is_some()
-                || guard.check_precious_vault(&path).is_some()
+                || guard.check_subtree(&path, &[]).is_some()
             {
                 continue;
             }
