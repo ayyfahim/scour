@@ -8,7 +8,7 @@
 - **Status:**
   - `scour-core`: **28/28** unit + real-world safety evaluation tests passing.
   - `scour-ui`: Qt 6 + KDAB `cxx-qt 0.10` compiling cleanly on Linux & Windows MSVC, **0 QML warnings** under `QT_QPA_PLATFORM=offscreen`.
-  - `scripts/scour-dryrun.ps1`: `v0.2.0`, 100% pure ASCII, read-only, single-pass inline Layer 2 + `.git`/cache pruning, verified end-to-end on real Windows PowerShell 5.1 in CI (`632 ms` scan).
+  - `scripts/scour-dryrun.ps1`: `v0.3.0`, 100% pure ASCII, read-only, single-pass inline Layer 2 + `.git`/cache pruning, verified end-to-end on real Windows PowerShell 5.1 in CI (`632 ms` scan).
   - **GitHub Actions CI:** 5/5 green (`Core & CLI` on Windows/Ubuntu/macOS + `Desktop UI Qt 6` on Windows/Ubuntu).
 - **Processed user dry-run reports:**
   - `/home/antigravity/upload/a48cd830-e5a6-49a0-ad76-37c9ae80c927/scour-dryrun-report.json` (`C:\` default folders + AppData)
@@ -36,7 +36,7 @@
   - Add safe, idle-checked Layer 1 rules in `rules/windows_caches.toml` and in lockstep in `scripts/scour-dryrun.ps1` for VS Code / Cursor / Windsurf (`Cache\Cache_Data`, `CachedData`), Steam `htmlcache`, Teams (New) WebView2 cache, and age-gated Cargo/pnpm package caches.
   - Add regression tests in `crates/scour-core/tests/safety_eval.rs`.
 
-- [ ] **M2 — Persistent User Config & Exclusions Manager (`config.rs` + QML Settings + PS1 `-Exclude`)**
+- [ ] **(partly done: excluded folders are saved, editable in Settings, and mirrored as `-Exclude`; Rulebook text, thresholds and caps are not saved yet)** **M2 — Persistent User Config & Exclusions Manager (`config.rs` + QML Settings + PS1 `-Exclude`)**
   - Add `crates/scour-core/src/config.rs` to persist user-excluded folders, custom Rulebook text, scan thresholds, and cost caps to the OS config dir (`%APPDATA%\scour\config.toml` / `~/.config/scour/config.toml`).
   - Wire exclusions & persistent Rulebook/settings into `ScourController` and `Main.qml` (add/remove exclusion paths in Settings tab, 0 QML warnings).
   - Mirror `-Exclude` parameter support in `scripts/scour-dryrun.ps1` and verify in Windows CI E2E.

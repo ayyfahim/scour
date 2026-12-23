@@ -183,7 +183,11 @@ fn plain_names(text: &str) -> Vec<String> {
     let list = split_list(text);
     let short_phrase = text.split_whitespace().count() <= 2;
     list.into_iter()
-        .filter(|name| short_phrase || name.chars().next().is_some_and(char::is_uppercase))
+        .filter(|name| {
+            short_phrase
+                || name.starts_with('.')
+                || name.chars().next().is_some_and(char::is_uppercase)
+        })
         .collect()
 }
 
@@ -193,7 +197,10 @@ fn split_list(text: &str) -> Vec<String> {
             let mut names = Vec::new();
             let mut current: Vec<&str> = Vec::new();
             for word in part.split_whitespace() {
-                let bare = word.trim_matches(['.', ':', '!', '(', ')', '\'']);
+                // Keep a leading dot: `.git` is a different name than `git`.
+                let bare = word
+                    .trim_matches([':', '!', '(', ')', '\''])
+                    .trim_end_matches(['.', ':', '!']);
                 if FILLER.contains(&bare.to_lowercase().as_str()) || bare.is_empty() {
                     if !current.is_empty() {
                         names.push(current.join(" "));
@@ -240,6 +247,7 @@ mod tests {
         assert_eq!(never_touch_words("Clean old stuff. Never touch Family."), vec!["Family"]);
         assert_eq!(never_touch_words("never touch family"), vec!["family"]);
         assert_eq!(never_touch_words("Never touch:\n- Kids\n- Tax 2024"), vec!["Kids", "Tax 2024"]);
+        assert_eq!(never_touch_words("Never touch source code, .git, or Backups."), vec![".git", "Backups"]);
         assert!(never_touch_words("Clean everything older than 30 days").is_empty());
     }
 }

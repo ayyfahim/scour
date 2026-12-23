@@ -31,6 +31,7 @@ It combines deterministic OS/app cache rules and byte-verified structural cache 
 4. **3-Tier Video Inspection (`video.rs`) + BYOK Privacy (`ai.rs`, `secrets.rs`):**
    * **Tier 1 (Free, pure Rust):** Parses MP4/MOV container headers (skipping `mdat`) to separate editing exports (`Lavf`, Premiere, DaVinci, OBS, CapCut) from phone/camera clips (`Apple`, `Samsung`, GPS tags).
    * **Tier 2/3 (Opt-in):** Fast-seeks 6 frames locally into a single ~50 KB 2×3 JPEG contact sheet instead of uploading gigabytes of raw video, with an explicit cost estimate before running.
+   * **Decision models:** Defaults to `gemini-decision-2` (or `gpt-6-luna` on OpenAI), which return a probability per choice instead of free text. Scour also asks separately whether each item looks worth keeping, and only suggests cleanup when both answers agree. Folders and single big files are both covered.
    * **BYOK Privacy:** Direct PC-to-API calls only (Gemini, OpenAI-compatible, or local Ollama), Windows DPAPI encrypted key storage, automatic `%USER%` path anonymization, and hard API-call / USD caps.
 
 ---
