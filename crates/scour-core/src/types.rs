@@ -349,6 +349,14 @@ pub struct ScanConfig {
     pub dev_artifact_min_age_days: i64,
 }
 
+impl ScanConfig {
+    /// One limit for "too small to bother the AI with", for folders and single files alike.
+    pub fn set_min_folder_mb(&mut self, mb: u64) {
+        self.min_folder_size_bytes = mb.saturating_mul(1024 * 1024);
+        self.min_large_file_bytes = self.min_folder_size_bytes;
+    }
+}
+
 impl Default for ScanConfig {
     fn default() -> Self {
         Self {

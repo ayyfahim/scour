@@ -9,16 +9,18 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
 use scour_core::ai::{
     load_rulebook_preset, run_visual_video_triage, AiConfig, AiProvider, AiTriageResult, HttpAiBackend,
-    DEFAULT_GEMINI_MODEL, DEFAULT_OLLAMA_MODEL, DEFAULT_OPENAI_MODEL,
 };
-use scour_core::config;
+use scour_core::config::{self, Settings};
+use scour_core::overview::{disk_map, totals_by_confidence};
+use scour_core::quarantine::free_onedrive_space;
 use scour_core::safety::is_at_or_below_path;
 use scour_core::secrets;
 use scour_core::types::{
-    format_bytes, CleanupCandidate, Confidence, CostBudget, DetectionLayer, ScanConfig, ScanReport,
+    format_bytes, CleanupCandidate, Confidence, DetectionLayer, ScanReport,
 };
 use scour_core::ScourEngine;
-use std::path::PathBuf;
+use serde_json::json;
+use std::path::{Path, PathBuf};
 
 // Custom Qt::ItemDataRole values starting at Qt::UserRole (0x0100 = 256)
 const ROLE_ID: i32 = 256;
@@ -80,6 +82,12 @@ pub mod qobject {
         #[qproperty(i32, max_api_calls)]
         #[qproperty(f64, max_usd_budget)]
         #[qproperty(QString, excluded_folders)]
+        #[qproperty(i32, min_folder_mb)]
+        #[qproperty(i32, min_candidate_kb)]
+        #[qproperty(i32, dev_min_age_days)]
+        #[qproperty(QString, breakdown_json)]
+        #[qproperty(QString, map_json)]
+        #[qproperty(QString, map_folder)]
         type ScourController = super::ScourControllerRust;
 
         #[cxx_override]
@@ -142,6 +150,21 @@ pub mod qobject {
         #[qinvokable]
         fn save_excluded_folders(self: Pin<&mut Self>, folders: &QString);
 
+        /// Remember the Rulebook and settings for the next start.
+        #[qinvokable]
+        fn save_settings(self: Pin<&mut Self>);
+
+        /// Show a scanned folder on the disk map. An empty path shows everything scanned.
+        #[qinvokable]
+        fn open_map(self: Pin<&mut Self>, folder: &QString, aspect: f64);
+
+        #[qinvokable]
+        fn open_map_parent(self: Pin<&mut Self>, aspect: f64);
+
+        /// Make a OneDrive item online-only instead of removing it.
+        #[qinvokable]
+        fn free_cloud_space(self: Pin<&mut Self>, row: i32);
+
         #[qsignal]
         fn quarantine_updated(self: Pin<&mut Self>);
     }
@@ -174,7 +197,15 @@ pub struct ScourControllerRust {
     max_api_calls: i32,
     max_usd_budget: f64,
     excluded_folders: QString,
+    min_folder_mb: i32,
+    min_candidate_kb: i32,
+    dev_min_age_days: i32,
+    breakdown_json: QString,
+    map_json: QString,
+    map_folder: QString,
 
+    /// What is on disk now, to skip saving when nothing changed.
+    saved_settings: Option<Settings>,
     /// `None` when the saved list could not be read: scanning stays off until it is saved again.
     exclusions: Option<Vec<PathBuf>>,
     all_rows: Vec<CandidateRow>,
@@ -191,25 +222,33 @@ impl Default for ScourControllerRust {
             .to_string_lossy()
             .to_string();
 
-        let default_rulebook = load_rulebook_preset("youtube-creator").unwrap_or("");
-        let has_key = secrets::load_api_key(AiProvider::Gemini).is_some();
-        let (exclusions, status) = match config::load_exclusions() {
+        let (settings, settings_problem) = match Settings::load() {
+            Ok(settings) => (settings, None),
+            Err(err) => (Settings::default(), Some(err)),
+        };
+        let has_key = secrets::load_api_key(settings.provider_kind()).is_some();
+        let (exclusions, mut status) = match config::load_exclusions() {
             Ok(list) => (
                 Some(list),
                 "Ready — Dry-run safe mode active. Nothing deletes without confirmation.".to_string(),
             ),
             Err(err) => (None, format!("{EXCLUSIONS_UNREADABLE} ({err:#})")),
         };
+        if let (Some(err), Some(_)) = (&settings_problem, &exclusions) {
+            status = format!(
+                "Your saved Rulebook and settings could not be read, so the defaults are shown. Check your Rulebook before using AI. ({err:#})"
+            );
+        }
         let excluded_text = join_paths(exclusions.as_deref().unwrap_or_default());
 
         Self {
             scan_path: QString::from(&default_path),
-            rulebook_text: QString::from(default_rulebook),
+            rulebook_text: QString::from(&settings.rulebook),
             status_text: QString::from(&status),
             total_found_text: QString::from("0 B"),
             selected_size_text: QString::from("0 B"),
             busy: false,
-            include_system_rules: true,
+            include_system_rules: settings.include_system_rules,
             candidate_count: 0,
             visible_count: 0,
             selected_count: 0,
@@ -217,13 +256,20 @@ impl Default for ScourControllerRust {
             video_cost_text: QString::from("$0.0000"),
             filter_text: QString::from(""),
             confidence_filter: QString::from("all"),
-            ai_provider: QString::from("gemini"),
-            ai_model: QString::from(DEFAULT_GEMINI_MODEL),
-            ai_base_url: QString::from(""),
+            ai_provider: QString::from(&settings.provider),
+            ai_model: QString::from(&settings.model),
+            ai_base_url: QString::from(&settings.base_url),
             has_api_key: has_key,
-            max_api_calls: 25,
-            max_usd_budget: 0.25,
+            max_api_calls: settings.max_api_calls as i32,
+            max_usd_budget: settings.max_usd,
             excluded_folders: QString::from(&excluded_text),
+            min_folder_mb: i32::try_from(settings.min_folder_mb).unwrap_or(i32::MAX),
+            min_candidate_kb: i32::try_from(settings.min_candidate_kb).unwrap_or(i32::MAX),
+            dev_min_age_days: i32::try_from(settings.dev_min_age_days).unwrap_or(i32::MAX),
+            breakdown_json: QString::from("[]"),
+            map_json: QString::from("[]"),
+            map_folder: QString::from(""),
+            saved_settings: settings_problem.is_none().then_some(settings),
             exclusions,
             all_rows: Vec::new(),
             visible_indices: Vec::new(),
@@ -232,6 +278,9 @@ impl Default for ScourControllerRust {
         }
     }
 }
+
+/// Shape of the map until the window reports its real size.
+const DEFAULT_MAP_ASPECT: f64 = 1.6;
 
 const EXCLUSIONS_UNREADABLE: &str =
     "Your list of excluded folders could not be read. Save it again in Settings before scanning.";
@@ -271,7 +320,7 @@ fn merge_ai_rows(rows: &mut Vec<CandidateRow>, new: Vec<CleanupCandidate>, layer
 
 fn early_stop_note(result: &AiTriageResult) -> String {
     if let Some(ref err) = result.error {
-        format!(" Stopped early: {err}")
+        format!(" Not everything was checked: {err}")
     } else if result.stats.budget_exhausted {
         " Stopped at your spend/call limit, so some items were not checked.".to_string()
     } else {
@@ -354,7 +403,8 @@ impl qobject::ScourController {
             return;
         };
         let target_str = self.scan_path().to_string();
-        let include_sys = *self.include_system_rules();
+        self.as_mut().save_settings();
+        let settings = self.current_settings();
         self.as_mut().set_busy(true);
         self.as_mut()
             .set_status_text(QString::from(&format!("Scanning {} ...", target_str)));
@@ -362,14 +412,8 @@ impl qobject::ScourController {
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
             let engine = ScourEngine::with_exclusions(exclusions.clone());
-            let cfg = ScanConfig {
-                excluded_paths: exclusions,
-                roots: vec![PathBuf::from(&target_str)],
-                min_folder_size_bytes: 50 * 1024 * 1024,
-                min_candidate_bytes: 512 * 1024,
-                ..Default::default()
-            };
-            let result = engine.scan(&cfg, include_sys);
+            let cfg = settings.scan_config(vec![PathBuf::from(&target_str)], exclusions);
+            let result = engine.scan(&cfg, settings.include_system_rules);
 
             let _ = qt_thread.queue(move |mut qobj| {
                 qobj.as_mut().set_busy(false);
@@ -404,6 +448,7 @@ impl qobject::ScourController {
                         qobj.as_mut().rebuild_visible_model();
                         qobj.as_mut().set_ambiguous_video_count(video_count);
                         qobj.as_mut().refresh_video_cost();
+                        qobj.as_mut().show_map(None, DEFAULT_MAP_ASPECT);
                         qobj.as_mut().set_status_text(QString::from(&status));
                     }
                     Err(err) => {
@@ -435,6 +480,7 @@ impl qobject::ScourController {
                 return;
             }
         };
+        self.as_mut().save_settings();
         let rulebook = self.rulebook_text().to_string();
 
         self.as_mut().set_busy(true);
@@ -611,11 +657,21 @@ impl qobject::ScourController {
         let Some(exclusions) = self.exclusions_or_warn() else {
             return;
         };
-        let chosen: Vec<CleanupCandidate> = self
+        let checked: Vec<&CleanupCandidate> = self
             .all_rows
             .iter()
             .filter(|r| r.checked)
-            .map(|r| r.item.clone())
+            .map(|r| &r.item)
+            .collect();
+        // Something inside another chosen item moves along with it.
+        let chosen: Vec<CleanupCandidate> = checked
+            .iter()
+            .filter(|c| {
+                !checked
+                    .iter()
+                    .any(|o| o.path != c.path && is_at_or_below_path(&c.path, &o.path))
+            })
+            .map(|c| (*c).clone())
             .collect();
 
         if chosen.is_empty() {
@@ -634,7 +690,7 @@ impl qobject::ScourController {
         std::thread::spawn(move || {
             let engine = ScourEngine::with_exclusions(exclusions);
             let results = engine.quarantine_selected(&chosen);
-            let mut moved_ids = Vec::new();
+            let mut moved: Vec<PathBuf> = Vec::new();
             let mut freed = 0u64;
             let mut errors = 0usize;
             let mut first_error = String::new();
@@ -642,7 +698,7 @@ impl qobject::ScourController {
             for (cand, res) in chosen.iter().zip(results) {
                 match res {
                     Ok(entry) => {
-                        moved_ids.push(cand.id.clone());
+                        moved.push(cand.path.clone());
                         freed = freed.saturating_add(entry.size_bytes);
                     }
                     Err(err) => {
@@ -659,12 +715,12 @@ impl qobject::ScourController {
                 qobj.as_mut()
                     .rust_mut()
                     .all_rows
-                    .retain(|r| !moved_ids.contains(&r.item.id));
+                    .retain(|r| !moved.iter().any(|m| is_at_or_below_path(&r.item.path, m)));
                 qobj.as_mut().rebuild_visible_model();
 
                 qobj.as_mut().set_status_text(QString::from(&format!(
                     "Quarantined {} item(s) ({}) safely — {} error(s). Restore anytime from the Quarantine tab.{}",
-                    moved_ids.len(),
+                    moved.len(),
                     format_bytes(freed),
                     errors,
                     first_error
@@ -715,15 +771,11 @@ impl qobject::ScourController {
         if self.ai_provider() == provider {
             return;
         }
-        let model = match provider.to_string().as_str() {
-            "openai" => DEFAULT_OPENAI_MODEL,
-            "ollama" => DEFAULT_OLLAMA_MODEL,
-            _ => DEFAULT_GEMINI_MODEL,
-        };
+        let model = Settings::default_model(&provider.to_string());
         self.as_mut().set_ai_provider(provider.clone());
         self.as_mut().set_ai_model(QString::from(model));
         self.as_mut().set_ai_base_url(QString::from(""));
-        let has_key = secrets::load_api_key(self.provider_kind()).is_some();
+        let has_key = secrets::load_api_key(self.current_settings().provider_kind()).is_some();
         self.as_mut().set_has_api_key(has_key);
         self.as_mut().refresh_video_cost();
     }
@@ -777,13 +829,6 @@ impl qobject::ScourController {
         list
     }
 
-    fn provider_kind(&self) -> AiProvider {
-        match self.ai_provider().to_string().to_lowercase().as_str() {
-            "ollama" | "openai" | "openai_compatible" => AiProvider::OpenAiCompatible,
-            _ => AiProvider::Gemini,
-        }
-    }
-
     fn build_ai_config(&self) -> Result<AiConfig, String> {
         let mut config = self.ai_config();
         // A local model needs no key, so do not hand it one.
@@ -798,30 +843,126 @@ impl qobject::ScourController {
 
     /// The current AI settings, without the key.
     fn ai_config(&self) -> AiConfig {
-        let provider_str = self.ai_provider().to_string().to_lowercase();
-        let provider = self.provider_kind();
-        let base_str = self.ai_base_url().to_string();
-        let base_url = if base_str.trim().is_empty() {
-            if provider_str == "ollama" {
-                Some("http://localhost:11434/v1".to_string())
-            } else {
-                None
-            }
-        } else {
-            Some(base_str.trim().to_string())
-        };
+        self.current_settings().ai_config()
+    }
 
-        AiConfig {
-            provider,
+    /// The settings as shown in the window right now.
+    fn current_settings(&self) -> Settings {
+        Settings {
+            provider: self.ai_provider().to_string(),
             model: self.ai_model().to_string(),
-            base_url,
-            api_key: String::new(),
-            budget: CostBudget {
-                max_api_calls: (*self.max_api_calls()).max(1) as usize,
-                max_estimated_usd: (*self.max_usd_budget()).max(0.01),
-                ..Default::default()
-            },
+            base_url: self.ai_base_url().to_string(),
+            max_api_calls: (*self.max_api_calls()).max(1) as usize,
+            max_usd: (*self.max_usd_budget()).max(0.01),
+            min_folder_mb: (*self.min_folder_mb()).max(1) as u64,
+            min_candidate_kb: (*self.min_candidate_kb()).max(1) as u64,
+            dev_min_age_days: (*self.dev_min_age_days()).max(1).into(),
+            include_system_rules: *self.include_system_rules(),
+            rulebook: self.rulebook_text().to_string(),
         }
+    }
+
+    fn save_settings(mut self: Pin<&mut Self>) {
+        let settings = self.current_settings();
+        if self.saved_settings.as_ref() == Some(&settings) {
+            return;
+        }
+        match settings.save() {
+            Ok(()) => self.as_mut().rust_mut().saved_settings = Some(settings),
+            Err(err) => self.as_mut().set_status_text(QString::from(&format!(
+                "Could not save your Rulebook and settings: {err:#}"
+            ))),
+        }
+    }
+
+    fn open_map(self: Pin<&mut Self>, folder: &QString, aspect: f64) {
+        let folder = folder.to_string();
+        let folder = (!folder.is_empty()).then(|| PathBuf::from(folder));
+        self.show_map(folder, aspect);
+    }
+
+    fn open_map_parent(self: Pin<&mut Self>, aspect: f64) {
+        let current = PathBuf::from(self.map_folder().to_string());
+        let parent = self.last_report.as_ref().and_then(|report| {
+            let is_root = report.top_level_dirs.contains(&current);
+            let parent = current.parent().filter(|p| report.folders.contains_key(*p));
+            parent.filter(|_| !is_root).map(Path::to_path_buf)
+        });
+        self.show_map(parent, aspect);
+    }
+
+    fn show_map(mut self: Pin<&mut Self>, folder: Option<PathBuf>, aspect: f64) {
+        let Some(report) = self.last_report.as_ref() else {
+            return;
+        };
+        // With a single scanned folder, one big tile would say nothing, so open it right away.
+        let folder = folder.or_else(|| match report.top_level_dirs.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        });
+        let tiles = disk_map(
+            &report.folders,
+            &report.top_level_dirs,
+            folder.as_deref(),
+            aspect,
+        );
+        let tiles: Vec<_> = tiles
+            .iter()
+            .map(|t| {
+                json!({
+                    "label": t.label,
+                    "folder": t.folder.as_ref().map_or_else(String::new, |p| p.to_string_lossy().to_string()),
+                    "size": format_bytes(t.bytes),
+                    "x": t.x, "y": t.y, "w": t.w, "h": t.h,
+                })
+            })
+            .collect();
+        let name = folder.map_or_else(String::new, |p| p.to_string_lossy().to_string());
+        self.as_mut().set_map_folder(QString::from(&name));
+        self.as_mut()
+            .set_map_json(QString::from(&json!(tiles).to_string()));
+    }
+
+    fn free_cloud_space(mut self: Pin<&mut Self>, row: i32) {
+        if *self.busy() {
+            return;
+        }
+        let item = usize::try_from(row)
+            .ok()
+            .and_then(|row| self.visible_indices.get(row))
+            .and_then(|idx| self.all_rows.get(*idx))
+            .map(|r| r.item.clone());
+        let (Some(item), Some(exclusions)) = (item, self.exclusions_or_warn()) else {
+            return;
+        };
+        self.as_mut().set_busy(true);
+        self.as_mut().set_status_text(QString::from(
+            "Asking OneDrive to keep this item online only...",
+        ));
+
+        let qt_thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let engine = ScourEngine::with_exclusions(exclusions);
+            let result = free_onedrive_space(&item.path, &engine.guard);
+            let _ = qt_thread.queue(move |mut qobj| {
+                qobj.as_mut().set_busy(false);
+                let status = match result {
+                    Ok(()) => {
+                        qobj.as_mut()
+                            .rust_mut()
+                            .all_rows
+                            .retain(|r| r.item.path != item.path);
+                        qobj.as_mut().rebuild_visible_model();
+                        format!(
+                            "{} is now online only. OneDrive frees the space in the background, and the cloud copy stays.",
+                            item.path.display()
+                        )
+                    }
+                    Err(err) => format!("Could not free the space: {err:#}"),
+                };
+                qobj.as_mut().set_status_text(QString::from(&status));
+            });
+        });
     }
 
     fn rebuild_visible_model(mut self: Pin<&mut Self>) {
@@ -868,13 +1009,27 @@ impl qobject::ScourController {
     }
 
     fn recompute_totals(mut self: Pin<&mut Self>) {
-        let total_bytes: u64 = self.all_rows.iter().map(|r| r.item.size_bytes).sum();
-        let sel_bytes: u64 = self
-            .all_rows
+        let tiers = totals_by_confidence(self.all_rows.iter().map(|r| &r.item));
+        let total_bytes: u64 = tiers.iter().map(|t| t.bytes).sum();
+        let checked = self.all_rows.iter().filter(|r| r.checked);
+        let sel_bytes: u64 = totals_by_confidence(checked.map(|r| &r.item))
             .iter()
-            .filter(|r| r.checked)
-            .map(|r| r.item.size_bytes)
+            .map(|t| t.bytes)
             .sum();
+        let breakdown: Vec<_> = tiers
+            .iter()
+            .filter(|t| t.items > 0)
+            .map(|t| {
+                json!({
+                    "code": confidence_code_for(t.confidence),
+                    "size": format_bytes(t.bytes),
+                    "items": t.items,
+                    "share": t.bytes as f64 / total_bytes.max(1) as f64,
+                })
+            })
+            .collect();
+        self.as_mut()
+            .set_breakdown_json(QString::from(&json!(breakdown).to_string()));
         let total_count = self.all_rows.len() as i32;
         let vis_count = self.visible_indices.len() as i32;
         let sel_count = self.all_rows.iter().filter(|r| r.checked).count() as i32;

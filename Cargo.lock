@@ -1323,6 +1323,7 @@ dependencies = [
  "cxx-qt-lib",
  "dirs",
  "scour-core",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
 ]

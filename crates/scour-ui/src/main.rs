@@ -1,3 +1,6 @@
+// A desktop app should not open a black console window next to it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 pub mod controller;
 pub mod quarantine_model;
 

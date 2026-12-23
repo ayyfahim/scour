@@ -1,13 +1,14 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use scour_core::ai::{
-    resolve_rulebook, run_visual_video_triage, AiConfig, AiProvider, HttpAiBackend,
-    DEFAULT_GEMINI_MODEL, DEFAULT_OLLAMA_MODEL, DEFAULT_OPENAI_MODEL,
+    resolve_rulebook, run_visual_video_triage, AiConfig, AiProvider, AiTriageResult, HttpAiBackend,
 };
-use scour_core::config;
+use scour_core::config::{self, Settings};
+use scour_core::report::DryRunReport;
+use scour_core::safety::SafetyGuard;
 use scour_core::scanner::measure_tree;
 use scour_core::secrets;
-use scour_core::types::{format_bytes, CleanupCandidate, Confidence, CostBudget, ScanConfig};
+use scour_core::types::{format_bytes, CleanupCandidate, Confidence, ScanConfig};
 use scour_core::video;
 use scour_core::ScourEngine;
 use std::path::PathBuf;
@@ -30,12 +31,12 @@ enum Commands {
         /// Directories or drives to scan (e.g. D:\ or ~/Downloads).
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Minimum folder size in MB to summarize for AI triage.
-        #[arg(long, default_value_t = 50)]
-        min_folder_mb: u64,
-        /// Minimum candidate size in KB to report.
-        #[arg(long, default_value_t = 1024)]
-        min_candidate_kb: u64,
+        /// Minimum folder size in MB to summarize for AI triage (default: your saved setting).
+        #[arg(long)]
+        min_folder_mb: Option<u64>,
+        /// Minimum candidate size in KB to report (default: your saved setting).
+        #[arg(long)]
+        min_candidate_kb: Option<u64>,
         /// Also evaluate Layer 1 known OS/AppData cache rules and Layer 4 orphan detection.
         #[arg(long)]
         system_rules: bool,
@@ -52,27 +53,11 @@ enum Commands {
         /// Directories or drives to analyze.
         #[arg(required = true)]
         paths: Vec<PathBuf>,
-        /// Rulebook preset (`youtube-creator`, `software-developer`, `gamer`), file path, or inline text.
-        #[arg(long, default_value = "youtube-creator")]
-        rulebook: String,
-        /// AI provider backend.
-        #[arg(long, value_enum, default_value_t = ProviderArg::Gemini)]
-        provider: ProviderArg,
-        /// Model name (default: gemini-decision-2, gpt-6-luna, or qwen2.5:7b for Ollama).
+        #[command(flatten)]
+        ai: AiArgs,
+        /// Minimum folder size in MB to show the AI (default: your saved setting).
         #[arg(long)]
-        model: Option<String>,
-        /// Custom OpenAI-compatible or Ollama base URL (e.g. http://localhost:11434/v1).
-        #[arg(long)]
-        base_url: Option<String>,
-        /// Minimum folder size in MB to show the AI.
-        #[arg(long, default_value_t = 50)]
-        min_folder_mb: u64,
-        /// Maximum API calls allowed (hard cost guardrail).
-        #[arg(long, default_value_t = 25)]
-        max_calls: usize,
-        /// Maximum estimated USD spend allowed.
-        #[arg(long, default_value_t = 0.25)]
-        max_usd: f64,
+        min_folder_mb: Option<u64>,
         /// Opt in to Tier 2 visual contact-sheet inspection for ambiguous large videos.
         #[arg(long)]
         visual_videos: bool,
@@ -82,6 +67,17 @@ enum Commands {
         /// Output JSON instead of formatted table.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Read a report made by `scripts/scour-dryrun.ps1`: totals, timings and a safety check.
+    InspectReport {
+        /// Path to `scour-dryrun-report.json`.
+        file: PathBuf,
+        /// Also ask the AI about the folders in the report (nothing on this PC is scanned).
+        #[arg(long)]
+        run_ai: bool,
+        #[command(flatten)]
+        ai: AiArgs,
     },
 
     /// Manage same-drive Quarantine (_ScourQuarantine): list, move, restore, or purge.
@@ -100,10 +96,68 @@ enum Commands {
     InspectVideo {
         /// Path to a video file (.mp4 / .mov / .mkv).
         file: PathBuf,
-        /// Optional output path to generate a 768x512 2x3 JPEG contact sheet via ffmpeg.
+        /// Optional output path to generate a 768x512 2x3 JPEG contact sheet.
         #[arg(long)]
         contact_sheet: Option<PathBuf>,
     },
+}
+
+/// How to reach the AI. Anything left out comes from the settings saved in the desktop app.
+#[derive(Args)]
+struct AiArgs {
+    /// Rulebook preset (`youtube-creator`, `software-developer`, `gamer`), file path, or inline text.
+    #[arg(long)]
+    rulebook: Option<String>,
+    /// AI provider backend.
+    #[arg(long, value_enum)]
+    provider: Option<ProviderArg>,
+    /// Model name (default: gemini-decision-2, gpt-6-luna, or qwen2.5:7b for Ollama).
+    #[arg(long)]
+    model: Option<String>,
+    /// Custom OpenAI-compatible or Ollama base URL (e.g. http://localhost:11434/v1).
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Maximum API calls allowed (hard cost guardrail).
+    #[arg(long)]
+    max_calls: Option<usize>,
+    /// Maximum estimated USD spend allowed.
+    #[arg(long)]
+    max_usd: Option<f64>,
+}
+
+impl AiArgs {
+    /// Combine with the saved settings. Returns the AI connection and the Rulebook text.
+    fn resolve(self, saved: &Settings) -> Result<(AiConfig, String)> {
+        let mut settings = saved.clone();
+        if let Some(provider) = self.provider {
+            let name = provider.name();
+            if name != settings.provider {
+                // The saved model and address belong to the other provider.
+                settings.model = Settings::default_model(name).to_string();
+                settings.base_url = String::new();
+                settings.provider = name.to_string();
+            }
+        }
+        if let Some(model) = self.model {
+            settings.model = model;
+        }
+        if let Some(base_url) = self.base_url {
+            settings.base_url = base_url;
+        }
+        settings.max_api_calls = self.max_calls.unwrap_or(settings.max_api_calls);
+        settings.max_usd = self.max_usd.unwrap_or(settings.max_usd);
+
+        let mut config = settings.ai_config();
+        // A local model needs no key, so do not hand it one.
+        if settings.provider != "ollama" {
+            config.api_key = secrets::load_api_key(config.provider).unwrap_or_default();
+        }
+        let rulebook = match self.rulebook {
+            Some(value) => resolve_rulebook(&value)?,
+            None => settings.rulebook,
+        };
+        Ok((config, rulebook))
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -111,6 +165,16 @@ enum ProviderArg {
     Gemini,
     Openai,
     Ollama,
+}
+
+impl ProviderArg {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::Openai => "openai",
+            Self::Ollama => "ollama",
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -182,14 +246,15 @@ fn main() -> Result<()> {
             json,
         } => {
             let exclude = all_exclusions(exclude)?;
+            let saved = Settings::load()?;
             let engine = ScourEngine::with_exclusions(exclude.clone());
-            let cfg = ScanConfig {
-                roots: absolute_all(paths)?,
-                min_folder_size_bytes: min_folder_mb * 1024 * 1024,
-                min_candidate_bytes: min_candidate_kb * 1024,
-                excluded_paths: exclude,
-                ..Default::default()
-            };
+            let mut cfg = saved.scan_config(absolute_all(paths)?, exclude);
+            if let Some(mb) = min_folder_mb {
+                cfg.set_min_folder_mb(mb);
+            }
+            if let Some(kb) = min_candidate_kb {
+                cfg.min_candidate_bytes = kb * 1024;
+            }
 
             let report = engine.scan(&cfg, system_rules)?;
             if json {
@@ -231,73 +296,22 @@ fn main() -> Result<()> {
 
         Commands::Ai {
             paths,
-            rulebook,
-            provider,
-            model,
-            base_url,
+            ai,
             min_folder_mb,
-            max_calls,
-            max_usd,
             visual_videos,
             exclude,
             json,
         } => {
             let exclude = all_exclusions(exclude)?;
+            let saved = Settings::load()?;
+            let (ai_cfg, rulebook_text) = ai.resolve(&saved)?;
             let engine = ScourEngine::with_exclusions(exclude.clone());
-            let cfg = ScanConfig {
-                roots: absolute_all(paths)?,
-                min_folder_size_bytes: min_folder_mb * 1024 * 1024,
-                excluded_paths: exclude,
-                ..Default::default()
-            };
+            let mut cfg: ScanConfig = saved.scan_config(absolute_all(paths)?, exclude);
+            if let Some(mb) = min_folder_mb {
+                cfg.set_min_folder_mb(mb);
+            }
 
             let report = engine.scan(&cfg, false)?;
-            let rulebook_text = resolve_rulebook(&rulebook)?;
-
-            let api_key = match provider {
-                ProviderArg::Gemini => secrets::load_api_key(AiProvider::Gemini),
-                ProviderArg::Openai => secrets::load_api_key(AiProvider::OpenAiCompatible),
-                ProviderArg::Ollama => None,
-            }
-            .unwrap_or_default();
-            let ai_cfg = match provider {
-                ProviderArg::Gemini => AiConfig {
-                    provider: AiProvider::Gemini,
-                    model: model.unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string()),
-                    base_url,
-                    api_key,
-                    budget: CostBudget {
-                        max_api_calls: max_calls,
-                        max_estimated_usd: max_usd,
-                        ..Default::default()
-                    },
-                },
-                ProviderArg::Openai => AiConfig {
-                    provider: AiProvider::OpenAiCompatible,
-                    model: model.unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string()),
-                    base_url,
-                    api_key,
-                    budget: CostBudget {
-                        max_api_calls: max_calls,
-                        max_estimated_usd: max_usd,
-                        ..Default::default()
-                    },
-                },
-                ProviderArg::Ollama => AiConfig {
-                    provider: AiProvider::OpenAiCompatible,
-                    model: model.unwrap_or_else(|| DEFAULT_OLLAMA_MODEL.to_string()),
-                    base_url: Some(
-                        base_url.unwrap_or_else(|| "http://localhost:11434/v1".to_string()),
-                    ),
-                    api_key: String::new(),
-                    budget: CostBudget {
-                        max_api_calls: max_calls,
-                        max_estimated_usd: max_usd,
-                        ..Default::default()
-                    },
-                },
-            };
-
             let backend = HttpAiBackend::new(ai_cfg.clone())?;
             let mut ai_res = engine.run_ai_triage_with_backend(
                 &backend,
@@ -329,32 +343,34 @@ fn main() -> Result<()> {
                     Err(err) => ai_res.error = Some(format!("{err:#}")),
                 }
             }
-            if let Some(ref err) = ai_res.error {
-                eprintln!("The AI run stopped early: {err}. Results so far are shown.");
-            }
-            if ai_res.stats.budget_exhausted {
-                eprintln!("Stopped at your spend/call limit, so some folders were not checked.");
-            }
+            warn_if_stopped_early(&ai_res);
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&ai_res.candidates)?);
                 return Ok(());
             }
 
-            println!(
-                "AI Triage Complete (Dry-Run Only) — {} API call(s), {} folders/files evaluated, est. ${:.4}",
-                ai_res.stats.api_calls_made,
-                ai_res.stats.folders_evaluated,
-                ai_res.stats.estimated_usd
-            );
-            if ai_res.stats.suggestions_blocked_by_safety > 0 {
-                println!(
-                    "SafetyGuard blocked {} unsafe AI suggestion(s).",
-                    ai_res.stats.suggestions_blocked_by_safety
-                );
+            print_ai_result(&ai_res);
+        }
+
+        Commands::InspectReport { file, run_ai, ai } => {
+            let report = DryRunReport::load(&file)?;
+            print_report(&report);
+            if run_ai {
+                let saved = Settings::load()?;
+                let (ai_cfg, rulebook) = ai.resolve(&saved)?;
+                let backend = HttpAiBackend::new(ai_cfg.clone())?;
+                let result = report.replay_ai(
+                    &backend,
+                    &rulebook,
+                    &ai_cfg.budget,
+                    saved.min_folder_mb * 1024 * 1024,
+                    &SafetyGuard::default(),
+                )?;
+                println!();
+                warn_if_stopped_early(&result);
+                print_ai_result(&result);
             }
-            println!();
-            print_candidates(&ai_res.candidates);
         }
 
         Commands::Quarantine { action } => {
@@ -498,6 +514,8 @@ fn main() -> Result<()> {
             println!("  Encoder:      {:?}", meta.encoder);
             println!("  Camera Maker: {:?}", meta.camera_maker);
             println!("  GPS Tag:      {}", meta.has_gps_tag);
+            println!("  Length:       {:?} s", meta.duration_secs);
+            println!("  Picture size: {:?}", meta.dimensions);
 
             if let Some(out) = contact_sheet {
                 let sheet = video::generate_contact_sheet(&file, &out)?;
@@ -507,6 +525,84 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn warn_if_stopped_early(result: &AiTriageResult) {
+    if let Some(ref err) = result.error {
+        eprintln!("The AI run did not finish everything: {err}. Results so far are shown.");
+    }
+    if result.stats.budget_exhausted {
+        eprintln!("Stopped at your spend/call limit, so some folders were not checked.");
+    }
+}
+
+fn print_ai_result(result: &AiTriageResult) {
+    println!(
+        "AI Triage Complete (Dry-Run Only) — {} API call(s), {} folders/files evaluated, est. ${:.4}",
+        result.stats.api_calls_made, result.stats.folders_evaluated, result.stats.estimated_usd
+    );
+    if result.stats.suggestions_blocked_by_safety > 0 {
+        println!(
+            "SafetyGuard blocked {} unsafe AI suggestion(s).",
+            result.stats.suggestions_blocked_by_safety
+        );
+    }
+    println!();
+    print_candidates(&result.candidates);
+}
+
+fn print_report(report: &DryRunReport) {
+    let s = &report.scan_stats;
+    println!(
+        "Dry-run report (script {}) — {} dirs, {} files ({})",
+        report.script_version,
+        s.dirs_scanned,
+        s.files_scanned,
+        format_bytes(s.total_bytes_seen)
+    );
+    println!(
+        "Safety skipped: {} protected | {} symlinks/junctions | {} cloud placeholders | {} running apps | {} errors",
+        s.skipped_protected,
+        s.skipped_reparse_or_symlink,
+        s.skipped_cloud_placeholders,
+        s.skipped_locked_apps,
+        s.skipped_errors
+    );
+    let timings: Vec<String> = report
+        .timings_ms
+        .iter()
+        .map(|(step, ms)| format!("{} {ms} ms", step.trim_end_matches("_ms")))
+        .collect();
+    println!("Time taken: {}", timings.join(", "));
+    println!(
+        "Videos: {} looked at, {} unclear",
+        report.tier1_video_probes.len(),
+        report.tier3_ambiguous_videos.len()
+    );
+
+    println!();
+    for (label, item) in report.finds() {
+        println!(
+            "  {:>10} | {:<17} | {}",
+            format_bytes(item.size_bytes),
+            label,
+            item.anonymized_path
+        );
+        if let Some(why) = item.reason.as_ref().or(item.name.as_ref()) {
+            println!("      Reason: {why}");
+        }
+    }
+
+    println!();
+    let problems = report.problems();
+    if problems.is_empty() {
+        println!("Safety check: no problems found.");
+    } else {
+        println!("Safety check: {} PROBLEM(S) FOUND", problems.len());
+        for problem in problems {
+            println!("  ! {problem}");
+        }
+    }
 }
 
 fn absolute_all(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
