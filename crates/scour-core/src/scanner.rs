@@ -754,7 +754,7 @@ pub fn appdata_dirs(roots: &[PathBuf], guard: &SafetyGuard) -> Vec<PathBuf> {
                 if meta.is_dir()
                     && !is_unsafe_reparse_or_symlink(&path, &meta)
                     && guard.check_protected(&path).is_none()
-                    && guard.check_appdata_guard(&path).is_none()
+                    && !guard.is_private_app_folder(&entry.file_name())
                 {
                     queue.push_back((path, depth + 1));
                 }

@@ -312,6 +312,12 @@ impl SafetyGuard {
         None
     }
 
+    /// Whether a folder with this name holds private app data (logins, saves), wherever it is.
+    pub(crate) fn is_private_app_folder(&self, name: &std::ffi::OsStr) -> bool {
+        self.appdata_blocked_names
+            .contains(&name.to_string_lossy().to_lowercase())
+    }
+
     /// Layer 3 AppData guardrail: checks whether a candidate inside `%AppData%` / `%LocalAppData%`
     /// touches protected database/profile/save/executable signatures.
     pub fn check_appdata_guard(&self, path: &Path) -> Option<ProtectionReason> {
