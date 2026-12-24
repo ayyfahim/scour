@@ -236,7 +236,15 @@ mod tests {
     fn embedded_windows_rules_parse_cleanly() {
         let rules = load_rules(None).expect("embedded rules must parse");
         assert!(rules.len() >= 10);
-        assert!(rules.iter().any(|r| r.id == "chromium-browsers-cache"));
+        // An open Chrome must not hold back the other browsers.
+        for browser in ["chrome", "msedge", "brave", "vivaldi"] {
+            let own: Vec<_> = rules
+                .iter()
+                .filter(|r| r.processes.iter().any(|p| p == browser))
+                .collect();
+            assert!(!own.is_empty(), "{browser}");
+            assert!(own.iter().all(|r| r.processes.len() == 1), "{browser}");
+        }
         assert!(rules.iter().any(|r| r.id == "gpu-shader-caches"));
         assert!(rules
             .iter()

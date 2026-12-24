@@ -690,6 +690,8 @@ function Test-DirHasPreciousMarkers {
                 $attrs = [int]$entry.Attributes
                 if (($attrs -band $ATTR_REPARSE_POINT) -ne 0) { continue }
                 $ln = $entry.Name.ToLowerInvariant()
+                # The public list of trusted websites that Python packages bring along
+                if ($ln -eq "cacert.pem") { continue }
                 if ($ln -eq ".git" -or $ln -eq ".env" -or $ln.EndsWith(".pem") -or $ln.EndsWith(".key")) {
                     return $true
                 }
@@ -1256,7 +1258,7 @@ function Invoke-Layer1KnownRules {
 
             $ageDays = $null
             if ($null -ne $m.NewestUtc) {
-                $ageDays = [int][Math]::Floor([Math]::Max(0, ($now - $m.NewestUtc).TotalDays))
+                $ageDays = [int][Math]::Floor([Math]::Max(0.0, ($now - $m.NewestUtc).TotalDays))
                 if ($rule.MinAge -gt 0 -and $ageDays -lt $rule.MinAge) { continue }
             }
 
@@ -1361,7 +1363,7 @@ function Invoke-Layer4OrphanAppData {
                 $m = Measure-DirSafe -DirPath $sub.FullName -MaxFiles 25000
                 if ($m.SizeBytes -lt $MinSizeBytes) { continue }
                 if ($null -eq $m.NewestUtc) { continue }
-                $staleDays = [int][Math]::Floor([Math]::Max(0, ($now - $m.NewestUtc).TotalDays))
+                $staleDays = [int][Math]::Floor([Math]::Max(0.0, ($now - $m.NewestUtc).TotalDays))
                 if ($staleDays -lt $MinStaleDays) { continue }
 
                 $results.Add([PSCustomObject]@{
@@ -1418,7 +1420,7 @@ function Inspect-DirFingerprints {
                 $nt = $m.NewestUtc
             }
             if ($sz -ge $MinCandidateBytes) {
-                $ageDays = if ($null -ne $nt) { [int][Math]::Floor([Math]::Max(0, ($now - $nt).TotalDays)) } else { $null }
+                $ageDays = if ($null -ne $nt) { [int][Math]::Floor([Math]::Max(0.0, ($now - $nt).TotalDays)) } else { $null }
                 [void]$ClaimedSet.Add($DirPath)
                 $OutList.Add([PSCustomObject]@{
                     category        = "chromium_cache"
@@ -1453,7 +1455,7 @@ function Inspect-DirFingerprints {
                 foreach ($f in $pdi.EnumerateFiles("*.nupkg")) {
                     if ($f.Name.ToLowerInvariant() -ne $keepPkg -and $f.Length -ge $MinCandidateBytes) {
                         $ft = Get-EffectiveTouchUtc -Item $f
-                        $fAge = if ($null -ne $ft) { [int][Math]::Floor([Math]::Max(0, ($now - $ft).TotalDays)) } else { $null }
+                        $fAge = if ($null -ne $ft) { [int][Math]::Floor([Math]::Max(0.0, ($now - $ft).TotalDays)) } else { $null }
                         $OutList.Add([PSCustomObject]@{
                             category        = "squirrel_old_package"
                             confidence      = "high_safe"
@@ -1479,7 +1481,7 @@ function Inspect-DirFingerprints {
                 if ($ext -eq ".dmp" -or $ext -eq ".mdmp" -or $ext -eq ".hdmp") {
                     if ($f.Length -ge $MinCandidateBytes -and (Test-VerifiedCrashDump -FilePath $f.FullName) -and (-not (Test-ScourPreciousVault -FullPath $DirPath))) {
                         $ft = Get-EffectiveTouchUtc -Item $f
-                        $fAge = if ($null -ne $ft) { [int][Math]::Floor([Math]::Max(0, ($now - $ft).TotalDays)) } else { $null }
+                        $fAge = if ($null -ne $ft) { [int][Math]::Floor([Math]::Max(0.0, ($now - $ft).TotalDays)) } else { $null }
                         $OutList.Add([PSCustomObject]@{
                             category        = "crash_dump"
                             confidence      = "high_safe"
@@ -1509,7 +1511,7 @@ function Inspect-DirFingerprints {
             $nt = $m.NewestUtc
         }
         if ($sz -ge $MinCandidateBytes) {
-            $ageDays = if ($null -ne $nt) { [int][Math]::Floor([Math]::Max(0, ($now - $nt).TotalDays)) } else { $null }
+            $ageDays = if ($null -ne $nt) { [int][Math]::Floor([Math]::Max(0.0, ($now - $nt).TotalDays)) } else { $null }
             $isActive = ($DevMinAgeDays -gt 0) -and (($null -eq $ageDays) -or ($ageDays -lt $DevMinAgeDays))
             $tagConfidence = if ($isActive) { "rebuildable_warning" } else { "high_safe" }
             $tagReason = if ($isActive) {
@@ -1591,7 +1593,7 @@ function Inspect-DirFingerprints {
             $nt = $m.NewestUtc
         }
         if ($sz -ge $MinCandidateBytes -and $null -ne $nt) {
-            $ageDays = [int][Math]::Floor([Math]::Max(0, ($now - $nt).TotalDays))
+            $ageDays = [int][Math]::Floor([Math]::Max(0.0, ($now - $nt).TotalDays))
             if ($ageDays -ge $DevMinAgeDays) {
                 [void]$ClaimedSet.Add($DirPath)
                 $OutList.Add([PSCustomObject]@{
@@ -1673,7 +1675,7 @@ function Add-LargeFile {
     $now = [DateTime]::UtcNow
     $anon = Format-AnonymizedPath -PathStr $File.FullName
     $touch = Get-EffectiveTouchUtc -Item $File
-    $age = if ($null -ne $touch) { [int][Math]::Floor([Math]::Max(0, ($now - $touch).TotalDays)) } else { $null }
+    $age = if ($null -ne $touch) { [int][Math]::Floor([Math]::Max(0.0, ($now - $touch).TotalDays)) } else { $null }
     $ageText = if ($null -ne $age) { "untouched ${age}d" } else { "age unknown" }
     $human = Format-Bytes -Bytes $File.Length
     $clues = @($NeighborClues.ToArray() | Where-Object { $_ -ne $File.Name } | Select-Object -First 4)
@@ -1813,7 +1815,7 @@ function Invoke-ScourWalkDir {
 
         if ($m.SizeBytes -ge $MinFolderBytes) {
             $nowFast = [DateTime]::UtcNow
-            $ageDaysFast = if ($null -ne $m.NewestUtc) { [int][Math]::Max(0, ($nowFast - $m.NewestUtc).TotalDays) } else { $null }
+            $ageDaysFast = if ($null -ne $m.NewestUtc) { [int][Math]::Floor([Math]::Max(0.0, ($nowFast - $m.NewestUtc).TotalDays)) } else { $null }
             $ageTextFast = if ($null -ne $ageDaysFast) { "untouched ${ageDaysFast}d" } else { "age unknown" }
             $isCloudFast = Test-UnderCloudRoot -FullPath $DirPath -CloudRoots $CloudRoots
             $cloudTagFast = if ($isCloudFast) { " [CLOUD_SYNCED]" } else { "" }
@@ -1962,7 +1964,7 @@ function Invoke-ScourWalkDir {
             # Inline Layer 2 crash dump detection (zero extra EnumerateFiles passes!)
             if (($ext -eq ".dmp" -or $ext -eq ".mdmp" -or $ext -eq ".hdmp") -and $fSize -ge $MinCandidateBytes) {
                 if ((-not (Test-ScourProtectedPath -RawPath $entry.FullName)) -and (Test-VerifiedCrashDump -FilePath $entry.FullName)) {
-                    $dAge = if ($null -ne $t) { [int][Math]::Floor([Math]::Max(0, ($now - $t).TotalDays)) } else { $null }
+                    $dAge = if ($null -ne $t) { [int][Math]::Floor([Math]::Max(0.0, ($now - $t).TotalDays)) } else { $null }
                     $Layer2List.Add([PSCustomObject]@{
                         category        = "crash_dump"
                         confidence      = "high_safe"
@@ -2049,7 +2051,7 @@ function Invoke-ScourWalkDir {
             $largestText = " | largest: " + ($lParts -join ", ")
         }
 
-        $ageDays = if ($null -ne $newestTouch) { [int][Math]::Floor([Math]::Max(0, ($now - $newestTouch).TotalDays)) } else { $null }
+        $ageDays = if ($null -ne $newestTouch) { [int][Math]::Floor([Math]::Max(0.0, ($now - $newestTouch).TotalDays)) } else { $null }
         $ageText = if ($null -ne $ageDays) { "untouched ${ageDays}d" } else { "age unknown" }
         $clueText = if ($neighborClues.Count -gt 0) { " | clues: " + (($neighborClues.ToArray() | Select-Object -First 6) -join ", ") } else { "" }
         $cloudTag = if ($isCloudSynced) { " [CLOUD_SYNCED]" } else { "" }

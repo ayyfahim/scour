@@ -490,6 +490,9 @@ pub(crate) fn dir_contains_precious_markers(dir: &Path) -> bool {
         .take(512)
     {
         let fname = entry.file_name().to_string_lossy().to_lowercase();
+        if fname == "cacert.pem" {
+            continue; // The public list of trusted websites that Python packages bring along.
+        }
         if fname == ".git" || fname == ".env" || fname.ends_with(".pem") || fname.ends_with(".key")
         {
             return true;
