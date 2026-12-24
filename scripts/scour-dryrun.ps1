@@ -44,7 +44,7 @@ $ErrorActionPreference = "Continue"
 # ==============================================================================
 # Constants (Synced 1:1 with crates/scour-core)
 # ==============================================================================
-$SCRIPT_VERSION = "0.4.0"
+$SCRIPT_VERSION = "0.5.0"
 
 # Win32 file attributes (checked BEFORE ever opening any file so OneDrive never hydrates!)
 $ATTR_REPARSE_POINT          = 0x00000400
@@ -210,7 +210,7 @@ function Get-CloudSyncRoots {
         }
     }
     if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
-        foreach ($sub in @("OneDrive", "Dropbox", "iCloudDrive")) {
+        foreach ($sub in @("OneDrive", "Dropbox", "iCloudDrive", "My Drive", "Google Drive")) {
             $p = Join-Path $env:USERPROFILE $sub
             if ((Test-Path -LiteralPath $p) -and (-not $roots.Contains($p))) {
                 $roots.Add($p)
@@ -218,6 +218,15 @@ function Get-CloudSyncRoots {
         }
     }
     return ,$roots.ToArray()
+}
+
+# Google Drive's G: looks like a normal disk, but reading a file there downloads it (mirrors is_cloud_drive)
+function Test-CloudDrive {
+    param([string]$PathStr)
+    if ($PathStr -notmatch '^[A-Za-z]:') { return $false }
+    $drive = $PathStr.Substring(0, 2) + "\"
+    try { if ((New-Object System.IO.DriveInfo($drive)).VolumeLabel -like "*Google Drive*") { return $true } } catch {}
+    return [System.IO.Directory]::Exists($drive + ".shortcut-targets-by-id")
 }
 
 function Test-UnderCloudRoot {
@@ -245,6 +254,9 @@ function Test-ScourProtectedPath {
     $lower = $RawPath.ToLowerInvariant().Replace('/', '\')
     if ($lower.Contains("\globalroot")) { return $true }
     if ($lower.Contains("_scourquarantine")) { return $true }
+    # Google Drive keeps files that are not uploaded yet in its own DriveFS folder, on any drive.
+    # The others hold login keys.
+    if ($lower -match '\\(drivefs|\.ssh|\.gnupg|\.aws)[. ]*(\\|$)') { return $true }
 
     # Strip \\?\ or \\.\ prefix for uniform volume-relative checks
     $stripped = $lower
@@ -1366,9 +1378,8 @@ function Inspect-DirFingerprints {
     )
     if (Test-ScourProtectedPath -RawPath $DirPath) { return $false }
     if (Test-ScourTouchesExclusion -FullPath $DirPath) { return $false }
-    if (Test-ScourPreciousVault -FullPath $DirPath) { return $false }
     foreach ($c in $ClaimedSet) {
-        if ($DirPath.StartsWith($c, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+        if ($DirPath -eq $c -or $DirPath.StartsWith($c.TrimEnd('\') + "\", [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
     }
 
     $now = [DateTime]::UtcNow
@@ -1376,7 +1387,7 @@ function Inspect-DirFingerprints {
     # 1. Byte-verified Chromium / Electron / WebView2 cache
     $chromeKind = Get-ChromiumCacheKind -DirPath $DirPath
     if ($null -ne $chromeKind) {
-        if ((-not (Test-ScourAppDataBlocked -FullPath $DirPath)) -and (Test-ChromiumParentUnlocked -CacheDir $DirPath)) {
+        if ((-not (Test-ScourPreciousVault -FullPath $DirPath)) -and (-not (Test-ScourAppDataBlocked -FullPath $DirPath)) -and (Test-ChromiumParentUnlocked -CacheDir $DirPath)) {
             $sz = $KnownSizeBytes
             $fc = $KnownFileCount
             $nt = $KnownNewestUtc
@@ -1408,7 +1419,7 @@ function Inspect-DirFingerprints {
     $updateExe = Join-Path $DirPath "Update.exe"
     $pkgDir = Join-Path $DirPath "packages"
     $relFile = Join-Path $pkgDir "RELEASES"
-    if ([System.IO.File]::Exists($updateExe) -and [System.IO.File]::Exists($relFile)) {
+    if ([System.IO.File]::Exists($updateExe) -and [System.IO.File]::Exists($relFile) -and (-not (Test-ScourPreciousVault -FullPath $DirPath))) {
         try {
             $keepPkg = $null
             foreach ($line in [System.IO.File]::ReadAllLines($relFile)) {
@@ -1446,7 +1457,7 @@ function Inspect-DirFingerprints {
             foreach ($f in $di.EnumerateFiles()) {
                 $ext = $f.Extension.ToLowerInvariant()
                 if ($ext -eq ".dmp" -or $ext -eq ".mdmp" -or $ext -eq ".hdmp") {
-                    if ($f.Length -ge $MinCandidateBytes -and (Test-VerifiedCrashDump -FilePath $f.FullName)) {
+                    if ($f.Length -ge $MinCandidateBytes -and (Test-VerifiedCrashDump -FilePath $f.FullName) -and (-not (Test-ScourPreciousVault -FullPath $DirPath))) {
                         $ft = Get-EffectiveTouchUtc -Item $f
                         $fAge = if ($null -ne $ft) { [int][Math]::Floor([Math]::Max(0, ($now - $ft).TotalDays)) } else { $null }
                         $OutList.Add([PSCustomObject]@{
@@ -1466,7 +1477,8 @@ function Inspect-DirFingerprints {
     }
 
     # 4. Universal CACHEDIR.TAG (43-byte exact signature, age-gated for active build caches)
-    if ((Test-ValidCachedirTag -DirPath $DirPath) -and (-not (Test-ScourAppDataBlocked -FullPath $DirPath)) -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) {
+    # `uv` also tags Python programs it installs. Those are no cache, so only a project's own .venv is offered (below).
+    if ((Test-ValidCachedirTag -DirPath $DirPath) -and (-not [System.IO.File]::Exists($DirPath + "\pyvenv.cfg")) -and (-not (Test-ScourPreciousVault -FullPath $DirPath)) -and (-not (Test-ScourAppDataBlocked -FullPath $DirPath)) -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) {
         $sz = $KnownSizeBytes
         $fc = $KnownFileCount
         $nt = $KnownNewestUtc
@@ -1548,7 +1560,7 @@ function Inspect-DirFingerprints {
         } catch {}
     }
 
-    if ($null -ne $devCat -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) {
+    if ($null -ne $devCat -and (-not (Test-ScourPreciousVault -FullPath $DirPath)) -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) {
         $sz = $KnownSizeBytes
         $fc = $KnownFileCount
         $nt = $KnownNewestUtc
@@ -1585,6 +1597,11 @@ function Inspect-DirFingerprints {
 # ==============================================================================
 function Test-FastPrunableCacheDir {
     param([string]$DirPath, [string]$LeafName, [string]$ParentPath)
+    # Most folders are none of these. Say so before the slower checks below.
+    if (-not (@("node_modules", "target", ".venv", "venv") -ccontains $LeafName) -and
+        -not [System.IO.File]::Exists($DirPath + "\index") -and
+        -not [System.IO.File]::Exists($DirPath + "\CACHEDIR.TAG") -and
+        -not [System.IO.File]::Exists($DirPath + "\index-dir\the-real-index")) { return $false }
     if (Test-ScourTouchesExclusion -FullPath $DirPath) { return $false }
     if (Test-ScourPreciousVault -FullPath $DirPath) { return $false }
 
@@ -1592,7 +1609,7 @@ function Test-FastPrunableCacheDir {
     if ($null -ne (Get-ChromiumCacheKind -DirPath $DirPath)) {
         return (-not (Test-ScourAppDataBlocked -FullPath $DirPath))
     }
-    if ((Test-ValidCachedirTag -DirPath $DirPath) -and (-not (Test-ScourAppDataBlocked -FullPath $DirPath)) -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) {
+    if ((Test-ValidCachedirTag -DirPath $DirPath) -and (-not [System.IO.File]::Exists($DirPath + "\pyvenv.cfg")) -and (-not (Test-ScourAppDataBlocked -FullPath $DirPath)) -and (-not (Test-DirHasPreciousMarkers -DirPath $DirPath))) {
         return $true
     }
 
@@ -2462,6 +2479,10 @@ $looseLargeCount = 0
 foreach ($root in $targetRoots) {
     if (-not [System.IO.Directory]::Exists($root)) {
         Write-Host "  [Skip] Path not found: $root" -ForegroundColor DarkYellow
+        continue
+    }
+    if (Test-CloudDrive -PathStr $root) {
+        Write-Host "  [Skip] $root is a cloud drive (such as Google Drive). Scanning it would download your files." -ForegroundColor DarkYellow
         continue
     }
     Write-Host "  Scanning $root ..." -ForegroundColor Gray

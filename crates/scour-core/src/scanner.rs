@@ -7,11 +7,11 @@
 //! - Deduplicates visited directories and hard links by unique filesystem File ID.
 //! - Computes effective age using `max(modified_time, creation_time)` (never unreliable `atime`).
 
-use crate::safety::SafetyGuard;
+use crate::safety::{is_at_or_below_path, SafetyGuard};
 use crate::types::{FileClue, FolderSummary, ScanConfig, ScanStats};
 use crate::video;
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
@@ -69,6 +69,10 @@ const NOTABLE_EXACT_NAMES: &[&str] = &[
 const NOTABLE_EXTENSIONS: &[&str] = &[
     "srt", "vtt", "prproj", "drp", "aep", "veg", "fcpxml", "uproject", "sln", "csproj",
 ];
+
+/// Smaller files are not checked for hard links on Windows (same limit as the dry-run script).
+#[cfg(windows)]
+const HARDLINK_MIN_BYTES: u64 = 65_536;
 
 /// How many large files per folder are remembered for one-by-one review (largest first).
 const MAX_LARGE_FILES_PER_FOLDER: usize = 200;
@@ -263,7 +267,7 @@ fn walk_dir(
     ambiguous_videos: &mut Vec<FileClue>,
     all_dirs: &mut Vec<PathBuf>,
 ) -> Option<FolderSummary> {
-    if depth > config.max_depth {
+    if depth > config.max_depth || config.progress.is_stopped() {
         return None;
     }
 
@@ -401,6 +405,7 @@ fn walk_dir(
 
             stats.files_scanned += 1;
             stats.total_bytes_seen = stats.total_bytes_seen.saturating_add(counted_size);
+            config.progress.add_file(counted_size);
             direct_size = direct_size.saturating_add(counted_size);
             total_size = total_size.saturating_add(counted_size);
             file_count += 1;
@@ -627,8 +632,9 @@ fn is_multi_linked(meta: &Metadata) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = meta;
-        true // Checked cleanly via GetFileInformationByHandle only if needed
+        // Windows tells this only after opening the file, and doing that for every tiny file makes a
+        // scan several times slower without changing the totals.
+        meta.len() >= HARDLINK_MIN_BYTES
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -708,7 +714,7 @@ pub(crate) fn detect_cloud_sync_roots() -> Vec<PathBuf> {
         }
     }
     if let Some(home) = dirs::home_dir() {
-        for sub in ["OneDrive", "Dropbox", "iCloudDrive"] {
+        for sub in ["OneDrive", "Dropbox", "iCloudDrive", "My Drive", "Google Drive"] {
             let p = home.join(sub);
             if p.exists() {
                 roots.push(p);
@@ -728,9 +734,112 @@ fn is_volume_root(path: &Path) -> bool {
             && (bytes[2] == b'\\' || bytes[2] == b'/'))
 }
 
+/// Folders up to 4 levels deep in AppData, where unknown apps keep their caches. Bounded, so it takes
+/// seconds: the nearest folders come first (same limits as the dry-run script).
+pub fn appdata_dirs(roots: &[PathBuf], guard: &SafetyGuard) -> Vec<PathBuf> {
+    const MAX_DIRS: usize = 3500;
+    const MAX_DEPTH: usize = 4;
+    let mut found = Vec::new();
+    let mut queue: VecDeque<(PathBuf, usize)> = roots.iter().map(|r| (r.clone(), 0)).collect();
+    while let Some((dir, depth)) = queue.pop_front() {
+        if found.len() >= MAX_DIRS {
+            break;
+        }
+        if depth < MAX_DEPTH {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir()
+                    && !is_unsafe_reparse_or_symlink(&path, &meta)
+                    && guard.check_protected(&path).is_none()
+                    && guard.check_appdata_guard(&path).is_none()
+                {
+                    queue.push_back((path, depth + 1));
+                }
+            }
+        }
+        if depth > 0 {
+            found.push(dir);
+        }
+    }
+    found
+}
+
+/// Read what the user typed as the scan target: one or several folders separated by `;`.
+/// A folder inside another one on the list is left out, so nothing is scanned twice.
+pub fn parse_roots(text: &str) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for part in text.split(';') {
+        let part = part.trim().trim_matches('"').trim();
+        if part.is_empty() {
+            continue;
+        }
+        // `D:` alone means "the current folder on D:", which is never what people want.
+        let path = match part.as_bytes() {
+            [letter, b':'] if letter.is_ascii_alphabetic() => PathBuf::from(format!("{part}\\")),
+            _ => PathBuf::from(part),
+        };
+        if !roots.iter().any(|r| is_at_or_below_path(&path, r)) {
+            roots.retain(|r| !is_at_or_below_path(r, &path));
+            roots.push(path);
+        }
+    }
+    roots
+}
+
+/// The real disks of this PC with their free space. Cloud drives such as Google Drive are left out.
+/// Empty on macOS and Linux, where people pick a folder instead.
+pub fn list_drives() -> Vec<(PathBuf, u64)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+        };
+        const DRIVE_FIXED: u32 = 3;
+        let present = unsafe { GetLogicalDrives() };
+        (0u8..26)
+            .filter(|n| present & (1 << n) != 0)
+            .filter_map(|n| {
+                let root = format!("{}:\\", char::from(b'A' + n));
+                let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+                if unsafe { GetDriveTypeW(wide.as_ptr()) } != DRIVE_FIXED {
+                    return None;
+                }
+                let path = PathBuf::from(root);
+                if crate::safety::is_cloud_drive(&path) {
+                    return None;
+                }
+                let mut free = 0u64;
+                let ok = unsafe {
+                    GetDiskFreeSpaceExW(
+                        wide.as_ptr(),
+                        &mut free,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                (ok != 0).then_some((path, free))
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn several_scan_targets_are_split_and_nested_ones_dropped() {
+        let p = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(parse_roots(" /a/b ; \"/c d\" ;; "), p(&["/a/b", "/c d"]));
+        assert_eq!(parse_roots("/a/b/x;/a/b;/a/b/y"), p(&["/a/b"]));
+        assert_eq!(parse_roots("D:"), p(&["D:\\"]));
+        assert!(parse_roots(" ; ").is_empty());
+    }
     use tempfile::tempdir;
 
     #[test]
@@ -756,7 +865,7 @@ mod tests {
         fs::create_dir_all(&data_dir).unwrap();
 
         let file_a = data_dir.join("big.bin");
-        fs::write(&file_a, vec![0u8; 4096]).unwrap();
+        fs::write(&file_a, vec![0u8; 131_072]).unwrap();
 
         // Create a hardlink to the same file
         let file_b = data_dir.join("big_hardlink.bin");
@@ -780,6 +889,6 @@ mod tests {
         assert!(out.stats.skipped_reparse_or_symlink >= 1);
         let summary = out.folders.get(&data_dir).expect("folder summary created");
         // Hardlink must NOT be double-counted!
-        assert_eq!(summary.total_size_bytes, 4096);
+        assert_eq!(summary.total_size_bytes, 131_072);
     }
 }

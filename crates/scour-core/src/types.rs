@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Which detection layer discovered a cleanup candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -329,6 +331,38 @@ fn clue_list(clues: &[String], own_name: &str) -> String {
         .join(", ")
 }
 
+/// Live numbers of a running scan, and the switch that stops it.
+#[derive(Debug, Default)]
+pub struct ScanProgress {
+    files: AtomicU64,
+    bytes: AtomicU64,
+    stopped: AtomicBool,
+}
+
+impl ScanProgress {
+    pub(crate) fn add_file(&self, bytes: u64) {
+        self.files.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Files and bytes seen so far.
+    pub fn seen(&self) -> (u64, u64) {
+        (
+            self.files.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Ask the scan to stop. It then ends with an error instead of a half-finished report.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+}
+
 /// Configuration for a local filesystem scan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanConfig {
@@ -347,6 +381,9 @@ pub struct ScanConfig {
     pub min_candidate_bytes: u64,
     /// Minimum days untouched for dev/project build artifacts (`node_modules`, `target`, etc.).
     pub dev_artifact_min_age_days: i64,
+    /// Shared with whoever started the scan, to show progress or stop it.
+    #[serde(skip)]
+    pub progress: Arc<ScanProgress>,
 }
 
 impl ScanConfig {
@@ -367,6 +404,7 @@ impl Default for ScanConfig {
             excluded_paths: Vec::new(),
             min_candidate_bytes: 1024 * 1024, // 1 MB
             dev_artifact_min_age_days: 14,
+            progress: Arc::default(),
         }
     }
 }

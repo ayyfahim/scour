@@ -315,3 +315,66 @@ fn the_powershell_script_knows_every_cache_rule() {
         }
     }
 }
+
+#[test]
+fn login_keys_and_google_drive_cache_are_protected_on_any_drive() {
+    let guard = SafetyGuard::default();
+    for path in [
+        r"D:\DriveFS",
+        r"D:\DriveFS\1034\content_cache\d1",
+        r"C:\Users\Me\AppData\Local\Google\DriveFS",
+        r"D:\drivefs.\x",
+        r"C:\Users\Me\.ssh",
+        r"E:\old pc\.gnupg\private-keys-v1.d",
+        "/home/me/.aws",
+    ] {
+        assert!(blocked(&guard, path), "not blocked: {path:?}");
+    }
+    assert!(!blocked(&guard, r"D:\DriveFS notes"));
+}
+
+#[test]
+fn a_stopped_scan_gives_no_report() {
+    let tmp = tempdir().unwrap();
+    tag(&tmp.path().join("SomeCache"));
+    let cfg = ScanConfig {
+        roots: vec![tmp.path().to_path_buf()],
+        ..Default::default()
+    };
+    cfg.progress.stop();
+    let err = ScourEngine::default().scan(&cfg, false).unwrap_err();
+    assert!(err.to_string().contains("stopped"), "{err}");
+}
+
+#[test]
+fn installed_python_tools_are_no_cache() {
+    // `uv tool install` puts a real CACHEDIR.TAG into the program folder.
+    let tmp = tempdir().unwrap();
+    let tool = tmp.path().join("uv").join("tools").join("some-tool");
+    tag(&tool);
+    write(&tool.join("pyvenv.cfg"), 10);
+    assert!(found(tmp.path()).is_empty());
+
+    // A project's own environment can be built again, so that one is still offered.
+    let project = tmp.path().join("project");
+    tag(&project.join(".venv"));
+    write(&project.join(".venv").join("pyvenv.cfg"), 10);
+    write(&project.join("requirements.txt"), 10);
+    let report = scan(tmp.path());
+    assert_eq!(report.candidates.len(), 1);
+    assert_eq!(report.candidates[0].path, project.join(".venv"));
+    assert_eq!(report.candidates[0].confidence, Confidence::RebuildableWarning);
+}
+
+#[test]
+fn unknown_app_caches_are_found_four_levels_deep_but_not_private_folders() {
+    let tmp = tempdir().unwrap();
+    let local = tmp.path().join("AppData").join("Local");
+    let cache = local.join("NewApp").join("Data").join("Cache");
+    write(&cache.join("f_1"), 10);
+    write(&local.join("NewApp").join("Login Data").join("x"), 10);
+    let dirs = scour_core::scanner::appdata_dirs(&[local.clone()], &SafetyGuard::default());
+    assert!(dirs.contains(&cache), "{dirs:?}");
+    assert!(!dirs.contains(&local), "AppData itself is never a cache");
+    assert!(!dirs.iter().any(|d| d.ends_with("Login Data")));
+}

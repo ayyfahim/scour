@@ -6,7 +6,7 @@
 //! - Moving a folder to `D:\_ScourQuarantine\<uuid>\...` on the same NTFS volume is an instant O(1)
 //!   metadata rename (0 bytes copied), supports arbitrary sizes, and restores in one click.
 
-use crate::safety::{is_at_or_below_path, SafetyGuard};
+use crate::safety::{is_at_or_below_path, is_cloud_drive, SafetyGuard};
 use crate::types::{CleanupCandidate, DetectionLayer};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -83,6 +83,12 @@ impl QuarantineManager {
                 "Refused to quarantine sensitive AppData path {:?}: {:?}",
                 candidate.path,
                 reason
+            );
+        }
+        if is_cloud_drive(&candidate.path) {
+            bail!(
+                "Refused to quarantine {:?}: this drive lives in the cloud, so moving it would change the cloud copy",
+                candidate.path
             );
         }
         // Moving a folder moves everything inside it, so look all the way down.

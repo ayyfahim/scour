@@ -1,6 +1,7 @@
 import QtQuick
 // One fixed look everywhere: the native Windows style ignores our colours.
 import QtQuick.Controls.Fusion
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import com.scour.app
 
@@ -47,6 +48,19 @@ ApplicationWindow {
 
     QuarantineModel {
         id: quarantineModel
+    }
+
+    Timer {
+        interval: 500
+        repeat: true
+        running: scour.scanning
+        onTriggered: scour.refreshProgress()
+    }
+
+    FolderDialog {
+        id: folderDialog
+        title: "Choose a folder to scan"
+        onAccepted: scour.chooseFolder(selectedFolder)
     }
 
     // Deleting for good always asks first.
@@ -225,7 +239,7 @@ ApplicationWindow {
                             id: pathInput
                             Layout.fillWidth: true
                             text: scour.scanPath
-                            placeholderText: "Target drive or folder (e.g. D:\\ or C:\\Users\\You\\Downloads)"
+                            placeholderText: "Drive or folder to scan. Put ; between several, e.g. D:\\Videos; D:\\Games"
                             color: "#f8fafc"
                             onTextChanged: scour.scanPath = text
                             background: Rectangle {
@@ -233,6 +247,12 @@ ApplicationWindow {
                                 color: "#1e2433"
                                 border.color: "#334155"
                             }
+                        }
+
+                        Button {
+                            text: "Choose Folder..."
+                            enabled: !scour.busy
+                            onClicked: folderDialog.open()
                         }
 
                         CheckBox {
@@ -249,12 +269,12 @@ ApplicationWindow {
                         }
 
                         Button {
-                            text: scour.busy ? "Scanning..." : "Scan (Dry-Run)"
-                            enabled: !scour.busy
-                            onClicked: scour.startScan()
+                            text: scour.scanning ? "Stop" : "Scan (Dry-Run)"
+                            enabled: scour.scanning || !scour.busy
+                            onClicked: scour.scanning ? scour.stopScan() : scour.startScan()
                             background: Rectangle {
                                 radius: 6
-                                color: parent.enabled ? "#2563eb" : "#334155"
+                                color: scour.scanning ? "#b91c1c" : parent.enabled ? "#2563eb" : "#334155"
                             }
                             contentItem: Text {
                                 text: parent.text
@@ -281,6 +301,23 @@ ApplicationWindow {
                                 leftPadding: 14
                                 rightPadding: 14
                                 verticalAlignment: Text.AlignVCenter
+                            }
+                        }
+                    }
+
+                    // One button per real disk (Windows). Cloud drives are never listed.
+                    Row {
+                        id: driveRow
+                        readonly property var drives: JSON.parse(scour.drivesJson)
+                        visible: drives.length > 0
+                        spacing: 8
+                        Repeater {
+                            model: driveRow.drives
+                            delegate: Button {
+                                required property var modelData
+                                text: modelData.path + "  (" + modelData.free + " free)"
+                                enabled: !scour.busy
+                                onClicked: scour.scanPath = modelData.path
                             }
                         }
                     }
@@ -525,11 +562,18 @@ ApplicationWindow {
                                         }
 
                                         Text {
+                                            id: reasonLine
                                             text: "[" + layerLabel + " • " + ageText + "] " + reasonText
+                                            // Names on disk must never be read as formatting.
+                                            textFormat: Text.PlainText
                                             color: "#94a3b8"
                                             font.pixelSize: 12
                                             elide: Text.ElideRight
                                             Layout.fillWidth: true
+                                            HoverHandler { id: reasonHover }
+                                            ToolTip.visible: reasonHover.hovered && reasonLine.truncated
+                                            ToolTip.delay: 400
+                                            ToolTip.text: reasonText
                                         }
 
                                         // Proportional visual size bar relative to largest candidate
@@ -546,6 +590,14 @@ ApplicationWindow {
                                                 color: root.tiers[confidenceCode].color
                                             }
                                         }
+                                    }
+
+                                    Button {
+                                        text: "Show"
+                                        onClicked: scour.showInFolder(index)
+                                        ToolTip.visible: hovered
+                                        ToolTip.delay: 400
+                                        ToolTip.text: "Open the folder and look at it yourself"
                                     }
 
                                     Button {

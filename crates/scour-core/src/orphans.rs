@@ -6,14 +6,13 @@
 //! so AI + the user can inspect whether they are leftover caches or saves from an uninstalled app.
 
 use crate::safety::SafetyGuard;
-use crate::scanner::effective_touch_time;
+use crate::scanner::measure_tree;
 use crate::types::{CleanupCandidate, Confidence, DetectionLayer};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use uuid::Uuid;
-use walkdir::WalkDir;
 
 /// System/vendor folders in AppData that should never be treated as uninstalled third-party apps.
 const BUILTIN_VENDOR_IGNORE: &[&str] = &[
@@ -251,7 +250,7 @@ pub fn detect_orphan_appdata_folders(
                 continue;
             }
 
-            let (size_bytes, file_count, last_touched) = measure_bounded(&path);
+            let (size_bytes, file_count, last_touched) = measure_tree(&path);
             if size_bytes < min_size_bytes {
                 continue;
             }
@@ -290,29 +289,6 @@ fn normalize_app_token(s: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())
         .collect()
-}
-
-fn measure_bounded(dir: &Path) -> (u64, u64, Option<chrono::DateTime<Utc>>) {
-    let mut total = 0u64;
-    let mut count = 0u64;
-    let mut newest = None;
-    for entry in WalkDir::new(dir)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-        .take(50_000)
-    {
-        if entry.file_type().is_file() {
-            if let Ok(meta) = entry.metadata() {
-                total = total.saturating_add(meta.len());
-                count += 1;
-                if let Some(t) = effective_touch_time(&meta) {
-                    newest = Some(newest.map_or(t, |cur: chrono::DateTime<Utc>| cur.max(t)));
-                }
-            }
-        }
-    }
-    (total, count, newest)
 }
 
 #[cfg(test)]

@@ -53,7 +53,7 @@ impl Default for Settings {
             max_api_calls: budget.max_api_calls,
             max_usd: budget.max_estimated_usd,
             min_folder_mb: 50,
-            min_candidate_kb: 512,
+            min_candidate_kb: 1024,
             dev_min_age_days: 14,
             include_system_rules: true,
             rulebook: load_rulebook_preset("youtube-creator").unwrap_or("").into(),

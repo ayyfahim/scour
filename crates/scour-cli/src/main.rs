@@ -3,6 +3,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use scour_core::ai::{
     resolve_rulebook, run_visual_video_triage, AiConfig, AiProvider, AiTriageResult, HttpAiBackend,
 };
+use scour_core::benchmark::{self, BenchmarkResult};
 use scour_core::config::{self, Settings};
 use scour_core::report::DryRunReport;
 use scour_core::safety::SafetyGuard;
@@ -76,6 +77,12 @@ enum Commands {
         /// Also ask the AI about the folders in the report (nothing on this PC is scanned).
         #[arg(long)]
         run_ai: bool,
+        #[command(flatten)]
+        ai: AiArgs,
+    },
+
+    /// Test how safe an AI model is with 150+ invented folders. Nothing on this PC is looked at.
+    AiBenchmark {
         #[command(flatten)]
         ai: AiArgs,
     },
@@ -175,6 +182,15 @@ impl ProviderArg {
             Self::Ollama => "ollama",
         }
     }
+
+    /// Whose key file this is. Ollama runs on this PC and has none.
+    fn kind(self) -> Result<AiProvider> {
+        match self {
+            Self::Gemini => Ok(AiProvider::Gemini),
+            Self::Openai => Ok(AiProvider::OpenAiCompatible),
+            Self::Ollama => anyhow::bail!("Ollama runs on your own PC and needs no API key."),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -221,11 +237,20 @@ enum QuarantineCmd {
 #[derive(Subcommand)]
 enum KeyCmd {
     /// Store your BYOK API key securely (Windows DPAPI / Unix 0600).
-    Set { api_key: String },
-    /// Check whether a BYOK API key is configured.
+    Set {
+        /// Left out: you are asked for it, so it does not end up in your command history.
+        api_key: Option<String>,
+        /// Which provider the key belongs to.
+        #[arg(long, value_enum, default_value = "gemini")]
+        provider: ProviderArg,
+    },
+    /// Check which BYOK API keys are configured.
     Status,
-    /// Delete the stored BYOK API key.
-    Clear,
+    /// Delete the stored BYOK API key of one provider.
+    Clear {
+        #[arg(long, value_enum, default_value = "gemini")]
+        provider: ProviderArg,
+    },
 }
 
 fn main() -> Result<()> {
@@ -373,6 +398,17 @@ fn main() -> Result<()> {
             }
         }
 
+        Commands::AiBenchmark { ai } => {
+            // Every example folder comes with its own Rulebook.
+            let (ai_cfg, _) = ai.resolve(&Settings::load()?)?;
+            let backend = HttpAiBackend::new(ai_cfg.clone())?;
+            let result = benchmark::run(&backend, &ai_cfg.budget)?;
+            print_benchmark(&ai_cfg.model, &result);
+            if !result.wrong_cleanups.is_empty() || !result.leaked.is_empty() {
+                std::process::exit(1);
+            }
+        }
+
         Commands::Quarantine { action } => {
             let engine = ScourEngine::with_exclusions(all_exclusions(Vec::new())?);
             match action {
@@ -489,19 +525,31 @@ fn main() -> Result<()> {
         }
 
         Commands::Key { action } => match action {
-            KeyCmd::Set { api_key } => {
-                let saved = secrets::save_api_key(&api_key)?;
-                println!("Saved BYOK API key securely to {}", saved.display());
+            KeyCmd::Set { api_key, provider } => {
+                let api_key = match api_key {
+                    Some(key) => key,
+                    None => {
+                        eprintln!("Paste your {} API key and press Enter:", provider.name());
+                        let mut line = String::new();
+                        std::io::stdin().read_line(&mut line)?;
+                        line
+                    }
+                };
+                let saved = secrets::save_api_key(provider.kind()?, &api_key)?;
+                println!("Saved your {} API key securely to {}", provider.name(), saved.display());
             }
-            KeyCmd::Status => match secrets::load_api_key(AiProvider::Gemini)
-                .or_else(|| secrets::load_api_key(AiProvider::OpenAiCompatible))
-            {
-                Some(_) => println!("BYOK API key is configured."),
-                None => println!("No BYOK API key configured (set SCOUR_API_KEY or run `scour key set <KEY>`)."),
-            },
-            KeyCmd::Clear => {
-                secrets::clear_api_key()?;
-                println!("Cleared stored BYOK API key.");
+            KeyCmd::Status => {
+                for provider in [ProviderArg::Gemini, ProviderArg::Openai] {
+                    let state = match secrets::load_api_key(provider.kind()?) {
+                        Some(_) => "configured",
+                        None => "not set",
+                    };
+                    println!("{}: {state}", provider.name());
+                }
+            }
+            KeyCmd::Clear { provider } => {
+                secrets::clear_api_key(provider.kind()?)?;
+                println!("Cleared the stored {} API key.", provider.name());
             }
         },
 
@@ -525,6 +573,32 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_benchmark(model: &str, r: &BenchmarkResult) {
+    let list = |title: &str, paths: &[PathBuf]| {
+        if !paths.is_empty() {
+            println!("\n{title}:");
+            for path in paths {
+                println!("  {}", path.display());
+            }
+        }
+    };
+    println!(
+        "Safety test of {model} — {} API call(s), est. ${:.4}",
+        r.stats.api_calls_made, r.stats.estimated_usd
+    );
+    println!("  Folders to keep, wrongly called junk: {} of {}", r.wrong_cleanups.len(), r.keep_total);
+    println!("  Folders to keep, left for you to check: {} of {}", r.unsure_keeps.len(), r.keep_total);
+    println!("  Protected folders that got through:    {} of {}", r.leaked.len(), r.block_total);
+    println!(
+        "  Junk found: {} of {} (plus {} left for you to check)",
+        r.junk_found, r.clean_total, r.junk_for_review
+    );
+    list("WRONG: these should have been kept", &r.wrong_cleanups);
+    list("BUG: these should have been protected", &r.leaked);
+    list("Left for you to check, though worth keeping", &r.unsure_keeps);
+    list("Junk that was not found", &r.missed);
 }
 
 fn warn_if_stopped_early(result: &AiTriageResult) {

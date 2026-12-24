@@ -26,6 +26,10 @@ foreach ($app in @("AppOne", "AppTwo")) {
     MakeFile "$local\$app\cc\data.bin" (2*$MB) 40
     [IO.File]::WriteAllText("$local\$app\cc\CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55")
 }
+# A Python program installed by uv carries the same tag, but is no cache
+MakeFile "$fx\AppData\Roaming\uv\tools\sometool\lib.bin" (2*$MB) 40
+MakeFile "$fx\AppData\Roaming\uv\tools\sometool\pyvenv.cfg" 10 40
+[IO.File]::WriteAllText("$fx\AppData\Roaming\uv\tools\sometool\CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55")
 MakeFile "$local\Mozilla\Firefox\Profiles\ab.default\cache2\entries\e1" (2*$MB) 5
 MakeFile "$local\Mozilla\Firefox\Profiles\ab.default\storage\s1" (2*$MB) 5
 [void][IO.Directory]::CreateDirectory("$fx\AppData\Roaming")
@@ -46,6 +50,13 @@ MakeFile "$m\Family_2019\kids.mp4" (4*$MB) 400
 MakeFile "$m\Mixed\Backup\b.zip" (2*$MB) 400
 MakeFile "$m\Mixed\render_old\r.mov" (2*$MB) 400
 MakeFile "$m\Secret\s.mp4" (2*$MB) 400
+MakeFile "$m\DriveFS\upload.bin" (2*$MB) 400
+MakeFile "$m\.ssh\id_big" (2*$MB) 400
+# "cachetwo" starts with the same letters as the tagged "cache", but is its own cache
+foreach ($c in @("cache", "cachetwo")) {
+    MakeFile "$m\Tagged\$c\data.bin" (2*$MB) 40
+    [IO.File]::WriteAllText("$m\Tagged\$c\CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55")
+}
 # One 6 MB file under two names must count once
 MakeFile "$m\Twins\a.bin" (6*$MB) 90
 & cmd.exe /c mklink /H "$m\Twins\b.bin" "$m\Twins\a.bin" | Out-Null
@@ -92,6 +103,9 @@ Check "temp: single log file offered" (@($l1 -like "*single.log").Count -eq 1)
 Check "temp: database and deep key never offered" (@($l1 | Where-Object { $_ -like "*single.db" -or $_ -like "*\deep" }).Count -eq 0)
 $l2 = @($r.layer2_structural_fingerprints | ForEach-Object { $_.anonymized_path })
 Check "exclude: AppData cache honoured" ((@($l2 -like "*AppOne*").Count -eq 1) -and (@($l2 -like "*AppTwo*").Count -eq 0))
+Check "uv: installed Python tool is no cache" (@($l2 -like "*sometool*").Count -eq 0)
+Check "cache next to a cache with a similar name" (@($l2 -like "*\Tagged\*").Count -eq 2)
+Check "drivefs and ssh keys: never even listed" (-not ($raw -match "DriveFS|\.ssh"))
 Check "temp: fresh/repo/Temp itself not offered" (@($l1 | Where-Object { $_ -like "*fresh" -or $_ -like "*repo" -or $_ -like "*\Temp" }).Count -eq 0)
 Check "firefox cache2 only" ((@($l1 -like "*Firefox*").Count -eq 1) -and (@($l1 -like "*cache2").Count -eq 1))
 Check "vs code: cache only" ((@($l1 -like "*\Code\CachedData").Count -eq 1) -and (@($l1 -like "*\Code\User*").Count -eq 0))

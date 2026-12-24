@@ -12,8 +12,8 @@
 //!    `.venv`, Unity `Library`, Unreal `Intermediate`/`DerivedDataCache`).
 
 use crate::safety::{is_lockfile_free, SafetyGuard};
-use crate::scanner::{effective_touch_time, measure_tree};
-use crate::types::{CleanupCandidate, Confidence, DetectionLayer};
+use crate::scanner::{effective_touch_time, is_cloud_placeholder, measure_tree};
+use crate::types::{CleanupCandidate, Confidence, DetectionLayer, ScanProgress};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -44,25 +44,32 @@ pub fn detect_structural_caches(
     guard: &SafetyGuard,
     min_candidate_bytes: u64,
     dev_artifact_min_age_days: i64,
+    progress: &ScanProgress,
 ) -> Vec<CleanupCandidate> {
     let mut candidates = Vec::new();
     let mut claimed_roots: HashSet<PathBuf> = HashSet::new();
     let now = Utc::now();
 
     for dir in dirs {
-        if guard.check_protected(dir).is_some()
-            || guard.contains_user_exclusion(dir)
-            || guard.check_precious_vault(dir).is_some()
-        {
+        if progress.is_stopped() {
+            break;
+        }
+        if guard.check_protected(dir).is_some() || guard.contains_user_exclusion(dir) {
             continue;
         }
         if is_under_claimed(dir, &claimed_roots) {
             continue;
         }
 
+        // Looking for VM disks and vaults is slow, so it happens only once something was found.
+        let no_vault = || guard.check_precious_vault(dir).is_none();
+
         // 1. Chromium / Electron / WebView2 Blockfile or SimpleCache (byte-verified!)
         if let Some(kind) = detect_chromium_cache(dir) {
-            if guard.check_appdata_guard(dir).is_none() && chromium_parent_unlocked(dir) {
+            if no_vault()
+                && guard.check_appdata_guard(dir).is_none()
+                && chromium_parent_unlocked(dir)
+            {
                 let (size, count, touched) = measure_tree(dir);
                 if size >= min_candidate_bytes {
                     claimed_roots.insert(dir.clone());
@@ -86,18 +93,21 @@ pub fn detect_structural_caches(
         }
 
         // 2. Squirrel.Windows / Velopack superseded packages & old `app-X.Y.Z` versions
-        let squirrel_items = detect_squirrel_old_packages(dir, min_candidate_bytes);
-        for item in squirrel_items {
-            claimed_roots.insert(item.path.clone());
-            candidates.push(item);
-        }
+        let mut loose_items = detect_squirrel_old_packages(dir, min_candidate_bytes);
 
         // 3. Verified Windows crash dumps (`MDMP` / `PAGEDU64` / `PAGEDUMP`)
-        let dump_items = detect_verified_crash_dumps(dir, guard, min_candidate_bytes);
-        candidates.extend(dump_items);
+        loose_items.extend(detect_verified_crash_dumps(dir, guard, min_candidate_bytes));
+        if !loose_items.is_empty() && no_vault() {
+            claimed_roots.extend(loose_items.iter().map(|i| i.path.clone()));
+            candidates.extend(loose_items);
+        }
 
         // 4. Universal `CACHEDIR.TAG` (exact 43-byte signature, with safety checks & active-build age gate)
+        // `uv` also puts this tag into Python programs it installs. Those are no cache: they would stop
+        // working, so only an environment that belongs to a project is offered (below).
         if has_valid_cachedir_tag(dir)
+            && !dir.join("pyvenv.cfg").exists()
+            && no_vault()
             && guard.check_appdata_guard(dir).is_none()
             && !dir_contains_precious_markers(dir)
         {
@@ -148,8 +158,10 @@ pub fn detect_structural_caches(
         if let Some(dev_cand) =
             detect_anchored_dev_artifact(dir, dev_artifact_min_age_days, min_candidate_bytes, now)
         {
-            claimed_roots.insert(dir.clone());
-            candidates.push(dev_cand);
+            if no_vault() {
+                claimed_roots.insert(dir.clone());
+                candidates.push(dev_cand);
+            }
         }
     }
 
@@ -159,7 +171,7 @@ pub fn detect_structural_caches(
 /// Verify exact 43-byte `CACHEDIR.TAG` signature per the Cache Directory Tagging Specification.
 pub fn has_valid_cachedir_tag(dir: &Path) -> bool {
     let tag_path = dir.join("CACHEDIR.TAG");
-    let Ok(mut f) = File::open(&tag_path) else {
+    let Ok(mut f) = open_local(&tag_path) else {
         return false;
     };
     let mut buf = [0u8; 43];
@@ -212,7 +224,7 @@ pub fn is_verified_windows_crash_dump(path: &Path) -> bool {
         return false;
     }
 
-    let Ok(mut f) = File::open(path) else {
+    let Ok(mut f) = open_local(path) else {
         return false;
     };
     let mut header = [0u8; 8];
@@ -311,10 +323,7 @@ fn detect_verified_crash_dumps(
     };
     for entry in rd.flatten() {
         let p = entry.path();
-        if !p.is_file() || guard.check_protected(&p).is_some() {
-            continue;
-        }
-        if !is_verified_windows_crash_dump(&p) {
+        if !is_verified_windows_crash_dump(&p) || guard.check_protected(&p).is_some() {
             continue;
         }
         if let Ok(meta) = fs::symlink_metadata(&p) {
@@ -504,18 +513,27 @@ fn dir_has_extension(dir: &Path, target_ext: &str) -> bool {
 }
 
 fn is_under_claimed(dir: &Path, claimed: &HashSet<PathBuf>) -> bool {
-    claimed.iter().any(|root| dir.starts_with(root))
+    dir.ancestors().any(|a| claimed.contains(a))
+}
+
+/// Open a file only if its content is really on this PC, so OneDrive never starts a download.
+fn open_local(path: &Path) -> std::io::Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || is_cloud_placeholder(&meta) {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    File::open(path)
 }
 
 fn read_u32_le(path: &Path) -> Option<u32> {
-    let mut f = File::open(path).ok()?;
+    let mut f = open_local(path).ok()?;
     let mut buf = [0u8; 4];
     f.read_exact(&mut buf).ok()?;
     Some(u32::from_le_bytes(buf))
 }
 
 fn read_u64_le(path: &Path) -> Option<u64> {
-    let mut f = File::open(path).ok()?;
+    let mut f = open_local(path).ok()?;
     let mut buf = [0u8; 8];
     f.read_exact(&mut buf).ok()?;
     Some(u64::from_le_bytes(buf))

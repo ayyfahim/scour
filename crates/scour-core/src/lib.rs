@@ -4,6 +4,7 @@
 //! 3-tier video inspection, and same-drive Quarantine with one-click restore.
 
 pub mod ai;
+pub mod benchmark;
 pub mod config;
 pub mod decision_api;
 pub mod fingerprints;
@@ -24,7 +25,7 @@ use crate::ai::{AiBackend, AiConfig, AiTriageResult, HttpAiBackend};
 use crate::quarantine::{QuarantineEntry, QuarantineManager};
 use crate::safety::SafetyGuard;
 use crate::types::{CleanupCandidate, Confidence, ScanConfig, ScanReport};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -57,6 +58,18 @@ impl ScourEngine {
     /// - Layer 4: Orphaned AppData detection (when `include_system_rules` is true)
     /// - Hierarchical `FolderSummary` tree + Tier 1 video container probe
     pub fn scan(&self, config: &ScanConfig, include_system_rules: bool) -> Result<ScanReport> {
+        if let Some(root) = config.roots.iter().find(|r| safety::is_cloud_drive(r)) {
+            bail!(
+                "{} is a cloud drive (such as Google Drive), not a real disk. Scanning it would download your files, so Scour leaves it alone.",
+                root.display()
+            );
+        }
+        let stop_if_asked = || {
+            if config.progress.is_stopped() {
+                bail!("Scan stopped. Nothing was changed.");
+            }
+            Ok(())
+        };
         let mut candidates: Vec<CleanupCandidate> = Vec::new();
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
 
@@ -72,20 +85,28 @@ impl ScourEngine {
         }
 
         // Fast safe filesystem walk
+        stop_if_asked()?;
         let walk = scanner::scan_roots(config, &self.guard);
+        stop_if_asked()?;
 
         // Layer 2: Byte-verified structural cache fingerprints
+        let mut dirs = walk.all_dirs;
+        if include_system_rules {
+            dirs.extend(scanner::appdata_dirs(&default_appdata_roots(), &self.guard));
+        }
         for cand in fingerprints::detect_structural_caches(
-            &walk.all_dirs,
+            &dirs,
             &self.guard,
             config.min_candidate_bytes,
             config.dev_artifact_min_age_days,
+            &config.progress,
         ) {
             if seen_paths.insert(cand.path.clone()) {
                 candidates.push(cand);
             }
         }
 
+        stop_if_asked()?;
         // Layer 4: Orphaned AppData check (only when scanning system/AppData locations)
         if include_system_rules {
             let appdata_roots = default_appdata_roots();

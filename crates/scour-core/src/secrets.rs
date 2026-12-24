@@ -8,9 +8,10 @@
 use crate::ai::AiProvider;
 use anyhow::{Context, Result};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-const KEY_FILE_NAME: &str = "byok_api_key.bin";
+/// Older versions kept one key for every provider in this file.
+const OLD_KEY_FILE_NAME: &str = "byok_api_key.bin";
 
 /// Resolve the user's BYOK API key for one provider: environment variable first, then the local
 /// secure store. Another provider's variable is never used, so a Gemini key cannot end up at OpenAI.
@@ -28,42 +29,80 @@ pub fn load_api_key(provider: AiProvider) -> Option<String> {
         }
     }
 
-    let path = key_store_path()?;
-    let raw = fs::read(&path).ok()?;
-    unprotect_bytes(&raw).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    let dir = key_dir()?;
+    read_key(&dir.join(key_file_name(provider)))
+        .or_else(|| read_key(&dir.join(OLD_KEY_FILE_NAME)).filter(|key| owner_of(key) == provider))
 }
 
-/// Save a BYOK API key securely (DPAPI-encrypted on Windows, 0600 file on Unix).
-pub fn save_api_key(api_key: &str) -> Result<PathBuf> {
-    let path = key_store_path().context("Could not locate local config directory")?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
+/// Save a BYOK API key for one provider (DPAPI-encrypted on Windows, 0600 file on Unix).
+pub fn save_api_key(provider: AiProvider, api_key: &str) -> Result<PathBuf> {
+    let dir = key_dir().context("Could not locate local config directory")?;
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(key_file_name(provider));
     let protected = protect_bytes(api_key.trim().as_bytes())?;
-    fs::write(&path, protected)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
-
+    write_private(&path, &protected)?;
     Ok(path)
 }
 
-/// Remove the locally saved BYOK API key.
-pub fn clear_api_key() -> Result<()> {
-    if let Some(path) = key_store_path() {
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
+/// Remove the locally saved BYOK API key of one provider.
+pub fn clear_api_key(provider: AiProvider) -> Result<()> {
+    let Some(dir) = key_dir() else {
+        return Ok(());
+    };
+    let old = dir.join(OLD_KEY_FILE_NAME);
+    if read_key(&old).is_some_and(|key| owner_of(&key) == provider) {
+        fs::remove_file(old)?;
     }
-    Ok(())
+    match fs::remove_file(dir.join(key_file_name(provider))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
-fn key_store_path() -> Option<PathBuf> {
-    dirs::config_local_dir().map(|d| d.join("scour").join(KEY_FILE_NAME))
+fn key_dir() -> Option<PathBuf> {
+    dirs::config_local_dir().map(|d| d.join("scour"))
+}
+
+fn key_file_name(provider: AiProvider) -> &'static str {
+    match provider {
+        AiProvider::Gemini => "gemini_api_key.bin",
+        AiProvider::OpenAiCompatible => "openai_api_key.bin",
+    }
+}
+
+/// OpenAI-style keys start with `sk-`, Gemini keys never do.
+fn owner_of(key: &str) -> AiProvider {
+    if key.starts_with("sk-") {
+        AiProvider::OpenAiCompatible
+    } else {
+        AiProvider::Gemini
+    }
+}
+
+fn read_key(path: &Path) -> Option<String> {
+    let raw = fs::read(path).ok()?;
+    let key = unprotect_bytes(&raw).ok()?.trim().to_string();
+    (!key.is_empty()).then_some(key)
+}
+
+/// On Unix the file is private from the moment it exists, not a moment later.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+    }
+    #[cfg(not(unix))]
+    fs::write(path, bytes)?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -142,4 +181,33 @@ fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>> {
 #[cfg(not(windows))]
 fn unprotect_bytes(cipher: &[u8]) -> Result<String> {
     Ok(String::from_utf8(cipher.to_vec())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_shared_key_only_goes_to_the_provider_it_belongs_to() {
+        assert_eq!(owner_of("sk-proj-abc"), AiProvider::OpenAiCompatible);
+        assert_eq!(owner_of("AIzaSyAbc"), AiProvider::Gemini);
+        assert_ne!(
+            key_file_name(AiProvider::Gemini),
+            key_file_name(AiProvider::OpenAiCompatible)
+        );
+    }
+
+    #[test]
+    fn saved_keys_read_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("k.bin");
+        assert_eq!(read_key(&path), None);
+        write_private(&path, &protect_bytes(b"some key").unwrap()).unwrap();
+        assert_eq!(read_key(&path).as_deref(), Some("some key"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
 }

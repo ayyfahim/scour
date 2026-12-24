@@ -187,6 +187,18 @@ impl SafetyGuard {
             return Some(ProtectionReason::QuarantineDirectory);
         }
 
+        // Google Drive keeps files that are not uploaded yet in its own `DriveFS` folder, which the
+        // user can move to any drive. The others hold login keys.
+        for seg in raw.split(['\\', '/']) {
+            let seg = seg.trim_end_matches(['.', ' ']);
+            if let Some(name) = [".ssh", ".gnupg", ".aws", "DriveFS"]
+                .iter()
+                .find(|name| seg.eq_ignore_ascii_case(name))
+            {
+                return Some(ProtectionReason::SystemProtectedTree(name.to_string()));
+            }
+        }
+
         // Require absolute path (either Unix `/` or Windows `C:\` / `\\`).
         let is_windows_abs = looks_like_windows_absolute(raw);
         if !path.is_absolute() && !is_windows_abs {
@@ -513,6 +525,57 @@ impl SafetyGuard {
             .iter()
             .any(|excl| is_at_or_below_path(path, excl))
     }
+}
+
+/// True for drives that only look like a disk but live in the cloud, such as Google Drive's `G:`.
+///
+/// Their files carry none of the "online only" marks OneDrive uses, so reading a video header there
+/// would download it, and moving a file would change the cloud copy.
+pub fn is_cloud_drive(path: &Path) -> bool {
+    if path.components().any(|c| c.as_os_str() == "CloudStorage")
+        && path.to_string_lossy().contains("/Library/CloudStorage")
+    {
+        return true; // macOS mounts Google Drive, OneDrive and Dropbox here.
+    }
+    #[cfg(windows)]
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        let mut root = prefix.as_os_str().to_os_string();
+        root.push("\\");
+        return is_google_drive_label(&volume_label(&root))
+            || Path::new(&root).join(".shortcut-targets-by-id").exists();
+    }
+    false
+}
+
+/// `Google Drive`, or `me@example.com - Google Drive` when several accounts are connected.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_google_drive_label(label: &str) -> bool {
+    label.to_lowercase().contains("google drive")
+}
+
+#[cfg(windows)]
+fn volume_label(root: &std::ffi::OsStr) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    let wide: Vec<u16> = root.encode_wide().chain(std::iter::once(0)).collect();
+    let mut label = [0u16; 261];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return String::new();
+    }
+    let end = label.iter().position(|c| *c == 0).unwrap_or(label.len());
+    String::from_utf16_lossy(&label[..end])
 }
 
 /// Fail-closed check: returns `true` ONLY when no listed owning process is running AND

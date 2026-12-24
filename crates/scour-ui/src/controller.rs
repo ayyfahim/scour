@@ -6,7 +6,9 @@
 use chrono::Utc;
 use core::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
+use cxx_qt_lib::{
+    QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QUrl, QVariant,
+};
 use scour_core::ai::{
     load_rulebook_preset, run_visual_video_triage, AiConfig, AiProvider, AiTriageResult, HttpAiBackend,
 };
@@ -14,13 +16,15 @@ use scour_core::config::{self, Settings};
 use scour_core::overview::{disk_map, totals_by_confidence};
 use scour_core::quarantine::free_onedrive_space;
 use scour_core::safety::is_at_or_below_path;
+use scour_core::scanner::{list_drives, parse_roots};
 use scour_core::secrets;
 use scour_core::types::{
-    format_bytes, CleanupCandidate, Confidence, DetectionLayer, ScanReport,
+    format_bytes, CleanupCandidate, Confidence, DetectionLayer, ScanProgress, ScanReport,
 };
 use scour_core::ScourEngine;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // Custom Qt::ItemDataRole values starting at Qt::UserRole (0x0100 = 256)
 const ROLE_ID: i32 = 256;
@@ -50,6 +54,12 @@ pub mod qobject {
         include!("cxx-qt-lib/qstring.h");
         type QString = cxx_qt_lib::QString;
 
+        include!("cxx-qt-lib/qurl.h");
+        type QUrl = cxx_qt_lib::QUrl;
+
+        include!("cxx-qt-lib/qlist.h");
+        type QList_i32 = cxx_qt_lib::QList<i32>;
+
         include!("cxx-qt-lib/qhash.h");
         type QHash_i32_QByteArray = cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray>;
     }
@@ -67,6 +77,8 @@ pub mod qobject {
         #[qproperty(QString, total_found_text)]
         #[qproperty(QString, selected_size_text)]
         #[qproperty(bool, busy)]
+        #[qproperty(bool, scanning)]
+        #[qproperty(QString, drives_json)]
         #[qproperty(bool, include_system_rules)]
         #[qproperty(i32, candidate_count)]
         #[qproperty(i32, visible_count)]
@@ -105,8 +117,35 @@ pub mod qobject {
         #[inherit]
         fn end_reset_model(self: Pin<&mut Self>);
 
+        #[inherit]
+        #[qsignal]
+        fn data_changed(
+            self: Pin<&mut Self>,
+            top_left: &QModelIndex,
+            bottom_right: &QModelIndex,
+            roles: &QList_i32,
+        );
+
+        #[inherit]
+        fn index(&self, row: i32, column: i32, parent: &QModelIndex) -> QModelIndex;
+
         #[qinvokable]
         fn start_scan(self: Pin<&mut Self>);
+
+        #[qinvokable]
+        fn stop_scan(self: Pin<&mut Self>);
+
+        /// Show how far the running scan is. The window asks for this twice a second.
+        #[qinvokable]
+        fn refresh_progress(self: Pin<&mut Self>);
+
+        /// Use the folder chosen in the folder window as the scan target.
+        #[qinvokable]
+        fn choose_folder(self: Pin<&mut Self>, folder: &QUrl);
+
+        /// Show an item in Explorer / Finder / the file manager.
+        #[qinvokable]
+        fn show_in_folder(self: Pin<&mut Self>, row: i32);
 
         #[qinvokable]
         fn run_ai_triage(self: Pin<&mut Self>);
@@ -182,6 +221,8 @@ pub struct ScourControllerRust {
     total_found_text: QString,
     selected_size_text: QString,
     busy: bool,
+    scanning: bool,
+    drives_json: QString,
     include_system_rules: bool,
     candidate_count: i32,
     visible_count: i32,
@@ -212,6 +253,8 @@ pub struct ScourControllerRust {
     visible_indices: Vec<usize>,
     max_candidate_bytes: u64,
     last_report: Option<ScanReport>,
+    /// The scan that is running, if any.
+    progress: Arc<ScanProgress>,
 }
 
 impl Default for ScourControllerRust {
@@ -248,6 +291,8 @@ impl Default for ScourControllerRust {
             total_found_text: QString::from("0 B"),
             selected_size_text: QString::from("0 B"),
             busy: false,
+            scanning: false,
+            drives_json: QString::from(&drives_json()),
             include_system_rules: settings.include_system_rules,
             candidate_count: 0,
             visible_count: 0,
@@ -275,6 +320,7 @@ impl Default for ScourControllerRust {
             visible_indices: Vec::new(),
             max_candidate_bytes: 1,
             last_report: None,
+            progress: Arc::default(),
         }
     }
 }
@@ -284,6 +330,41 @@ const DEFAULT_MAP_ASPECT: f64 = 1.6;
 
 const EXCLUSIONS_UNREADABLE: &str =
     "Your list of excluded folders could not be read. Save it again in Settings before scanning.";
+
+/// The drive buttons above the list: `[{"path": "D:\\", "free": "60 GB"}]`.
+fn drives_json() -> String {
+    let drives: Vec<_> = list_drives()
+        .iter()
+        .map(|(path, free)| json!({ "path": path.to_string_lossy(), "free": format_bytes(*free) }))
+        .collect();
+    json!(drives).to_string()
+}
+
+/// Open the file manager with this item selected.
+fn reveal(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        // Explorer reads its command line in its own way, so the quotes must be exactly here.
+        // A Windows path can never contain a quote itself.
+        let mut c = std::process::Command::new("explorer.exe");
+        c.raw_arg(format!("/select,\"{}\"", path.display()));
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = std::process::Command::new("open");
+        c.arg("-R").arg(path);
+        c
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut command = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path.parent().unwrap_or(path));
+        c
+    };
+    command.spawn().map(|_| ())
+}
 
 fn join_paths(paths: &[PathBuf]) -> String {
     paths
@@ -402,29 +483,40 @@ impl qobject::ScourController {
         let Some(exclusions) = self.exclusions_or_warn() else {
             return;
         };
-        let target_str = self.scan_path().to_string();
+        let roots = parse_roots(&self.scan_path().to_string());
+        if let Some(problem) = match roots.iter().find(|r| !r.is_dir()) {
+            Some(missing) => Some(format!("Folder not found: {}", missing.display())),
+            None if roots.is_empty() => Some("Choose a drive or folder first.".to_string()),
+            None => None,
+        } {
+            self.as_mut().set_status_text(QString::from(&problem));
+            return;
+        }
         self.as_mut().save_settings();
         let settings = self.current_settings();
+        let mut cfg = settings.scan_config(roots, exclusions.clone());
+        cfg.progress = Arc::default();
+        self.as_mut().rust_mut().progress = cfg.progress.clone();
         self.as_mut().set_busy(true);
-        self.as_mut()
-            .set_status_text(QString::from(&format!("Scanning {} ...", target_str)));
+        self.as_mut().set_scanning(true);
+        self.as_mut().refresh_progress();
 
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
-            let engine = ScourEngine::with_exclusions(exclusions.clone());
-            let cfg = settings.scan_config(vec![PathBuf::from(&target_str)], exclusions);
+            let engine = ScourEngine::with_exclusions(exclusions);
             let result = engine.scan(&cfg, settings.include_system_rules);
 
             let _ = qt_thread.queue(move |mut qobj| {
                 qobj.as_mut().set_busy(false);
+                qobj.as_mut().set_scanning(false);
                 match result {
                     Ok(report) => {
                         let video_count = report.ambiguous_videos.len() as i32;
                         let status = format!(
-                            "Scanned {} dirs & {} files in {} ms (skipped {} protected, {} cloud placeholders)",
+                            "Scanned {} folders and {} files in {:.1} seconds (skipped {} protected, {} online-only)",
                             report.stats.dirs_scanned,
                             report.stats.files_scanned,
-                            report.stats.duration_ms,
+                            report.stats.duration_ms as f64 / 1000.0,
                             report.stats.skipped_protected,
                             report.stats.skipped_cloud_placeholders
                         );
@@ -453,11 +545,51 @@ impl qobject::ScourController {
                     }
                     Err(err) => {
                         qobj.as_mut()
-                            .set_status_text(QString::from(&format!("Scan failed: {err}")));
+                            .set_status_text(QString::from(&format!("{err:#}")));
                     }
                 }
             });
         });
+    }
+
+    fn stop_scan(mut self: Pin<&mut Self>) {
+        self.progress.stop();
+        self.as_mut().refresh_progress();
+    }
+
+    fn refresh_progress(mut self: Pin<&mut Self>) {
+        if !*self.scanning() {
+            return;
+        }
+        let text = if self.progress.is_stopped() {
+            "Stopping...".to_string()
+        } else {
+            let (files, bytes) = self.progress.seen();
+            format!("Scanning... {files} files, {} so far", format_bytes(bytes))
+        };
+        self.as_mut().set_status_text(QString::from(&text));
+    }
+
+    fn choose_folder(mut self: Pin<&mut Self>, folder: &QUrl) {
+        if let Some(path) = folder.to_local_file() {
+            // Qt gives `D:/Videos`; everything else in the window shows `D:\Videos`.
+            let path: PathBuf = Path::new(&path.to_string()).components().collect();
+            self.as_mut()
+                .set_scan_path(QString::from(path.to_string_lossy().as_ref()));
+        }
+    }
+
+    fn show_in_folder(mut self: Pin<&mut Self>, row: i32) {
+        let path = usize::try_from(row)
+            .ok()
+            .and_then(|row| self.visible_indices.get(row))
+            .and_then(|idx| self.all_rows.get(*idx))
+            .map(|r| r.item.path.clone());
+        if let Some(Err(err)) = path.map(|p| reveal(&p)) {
+            self.as_mut().set_status_text(QString::from(&format!(
+                "Could not open the file manager: {err}"
+            )));
+        }
     }
 
     fn run_ai_triage(mut self: Pin<&mut Self>) {
@@ -608,30 +740,39 @@ impl qobject::ScourController {
         let Some(&real_idx) = self.visible_indices.get(row as usize) else {
             return;
         };
-        self.as_mut().begin_reset_model();
         if let Some(entry) = self.as_mut().rust_mut().all_rows.get_mut(real_idx) {
             entry.checked = !entry.checked;
         }
-        self.as_mut().end_reset_model();
-        self.as_mut().recompute_totals();
+        self.ticks_changed(row, row);
     }
 
     fn select_safe_only(mut self: Pin<&mut Self>) {
-        self.as_mut().begin_reset_model();
         for entry in &mut self.as_mut().rust_mut().all_rows {
             entry.checked = entry.item.confidence == Confidence::HighSafe;
         }
-        self.as_mut().end_reset_model();
-        self.as_mut().recompute_totals();
+        let last = self.visible_indices.len() as i32 - 1;
+        self.ticks_changed(0, last);
     }
 
     fn clear_selection(mut self: Pin<&mut Self>) {
-        self.as_mut().begin_reset_model();
         for entry in &mut self.as_mut().rust_mut().all_rows {
             entry.checked = false;
         }
-        self.as_mut().end_reset_model();
-        self.as_mut().recompute_totals();
+        let last = self.visible_indices.len() as i32 - 1;
+        self.ticks_changed(0, last);
+    }
+
+    /// Redraw the ticks of these rows. The list stays where it is instead of jumping to the top.
+    fn ticks_changed(mut self: Pin<&mut Self>, first: i32, last: i32) {
+        if last >= first {
+            let parent = QModelIndex::default();
+            let from = self.index(first, 0, &parent);
+            let to = self.index(last, 0, &parent);
+            let mut roles = QList::<i32>::default();
+            roles.append(ROLE_CHECKED);
+            self.as_mut().data_changed(&from, &to, &roles);
+        }
+        self.recompute_totals();
     }
 
     fn set_filter_query(mut self: Pin<&mut Self>, query: &QString) {
@@ -745,7 +886,7 @@ impl qobject::ScourController {
         if raw.trim().is_empty() {
             return;
         }
-        match secrets::save_api_key(&raw) {
+        match secrets::save_api_key(self.current_settings().provider_kind(), &raw) {
             Ok(_) => {
                 self.as_mut().set_has_api_key(true);
                 self.as_mut().set_status_text(QString::from(
@@ -760,7 +901,7 @@ impl qobject::ScourController {
     }
 
     fn clear_api_key(mut self: Pin<&mut Self>) {
-        let _ = secrets::clear_api_key();
+        let _ = secrets::clear_api_key(self.current_settings().provider_kind());
         self.as_mut().set_has_api_key(false);
         self.as_mut()
             .set_status_text(QString::from("Cleared saved BYOK API key."));
