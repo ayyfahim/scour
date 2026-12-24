@@ -7,7 +7,7 @@
 //! - Deduplicates visited directories and hard links by unique filesystem File ID.
 //! - Computes effective age using `max(modified_time, creation_time)` (never unreliable `atime`).
 
-use crate::safety::{is_at_or_below_path, SafetyGuard};
+use crate::safety::{is_at_or_below_path, ProtectionReason, SafetyGuard};
 use crate::types::{FileClue, FolderSummary, ScanConfig, ScanStats};
 use crate::video;
 use chrono::{DateTime, Utc};
@@ -93,58 +93,53 @@ pub fn scan_roots(config: &ScanConfig, guard: &SafetyGuard) -> WalkOutput {
     let mut seen_hardlinks: HashSet<FileIdentity> = HashSet::new();
     let cloud_roots = detect_cloud_sync_roots();
 
-    for root in &config.roots {
-        if !root.exists() {
+    // A drive, `C:\Users` and a user's own folder may never be cleaned as a whole, so they are opened
+    // and their contents are looked at one by one.
+    let mut queue: VecDeque<PathBuf> = config.roots.iter().cloned().collect();
+    while let Some(dir) = queue.pop_front() {
+        if config.progress.is_stopped() {
+            break;
+        }
+        if !dir.exists() {
             stats.skipped_errors += 1;
             continue;
         }
-        if let Some(_reason) = guard.check_protected(root) {
-            // Allow scanning *from* a drive root like `D:\` by iterating its safe children,
-            // while still refusing system trees like `C:\Windows`.
-            if is_volume_root(root) {
-                if let Ok(entries) = fs::read_dir(root) {
-                    for entry in entries.flatten() {
-                        let child = entry.path();
-                        if guard.check_protected(&child).is_some() {
-                            stats.skipped_protected += 1;
-                            continue;
+        if guard.is_user_excluded(&dir) {
+            stats.skipped_protected += 1;
+            continue;
+        }
+        match guard.check_protected(&dir) {
+            None => {}
+            Some(ProtectionReason::VolumeOrProfileRoot) => {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    stats.skipped_errors += 1; // Such as another user's folder.
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        queue.push_back(child); // Links are no folders here, so none is followed.
+                    } else if guard.check_protected(&child).is_some() {
+                        stats.skipped_protected += 1;
+                    } else if let Some(clue) =
+                        loose_root_file(&child, config, &cloud_roots, &mut stats)
+                    {
+                        if is_ambiguous(&clue, &[]) {
+                            ambiguous_videos.push(clue.clone());
                         }
-                        if child.is_dir() {
-                            if let Some(summary) = walk_dir(
-                                &child,
-                                0,
-                                config,
-                                guard,
-                                &cloud_roots,
-                                &mut visited_dirs,
-                                &mut seen_hardlinks,
-                                &mut stats,
-                                &mut folders,
-                                &mut ambiguous_videos,
-                                &mut all_dirs,
-                            ) {
-                                if summary.total_size_bytes >= config.min_folder_size_bytes {
-                                    top_level_dirs.push(child.clone());
-                                }
-                            }
-                        } else if let Some(clue) =
-                            loose_root_file(&child, config, &cloud_roots, &mut stats)
-                        {
-                            if is_ambiguous(&clue, &[]) {
-                                ambiguous_videos.push(clue.clone());
-                            }
-                            loose_files.push(clue);
-                        }
+                        loose_files.push(clue);
                     }
                 }
-            } else {
-                stats.skipped_protected += 1;
+                continue;
             }
-            continue;
+            Some(_) => {
+                stats.skipped_protected += 1;
+                continue;
+            }
         }
 
         if let Some(summary) = walk_dir(
-            root,
+            &dir,
             0,
             config,
             guard,
@@ -157,7 +152,7 @@ pub fn scan_roots(config: &ScanConfig, guard: &SafetyGuard) -> WalkOutput {
             &mut all_dirs,
         ) {
             if summary.total_size_bytes >= config.min_folder_size_bytes {
-                top_level_dirs.push(root.clone());
+                top_level_dirs.push(dir);
             }
         }
     }
@@ -722,16 +717,6 @@ pub(crate) fn detect_cloud_sync_roots() -> Vec<PathBuf> {
         }
     }
     roots
-}
-
-fn is_volume_root(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    let bytes = s.as_bytes();
-    s == "/"
-        || (bytes.len() == 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/'))
 }
 
 /// Folders up to 4 levels deep in AppData, where unknown apps keep their caches. Bounded, so it takes

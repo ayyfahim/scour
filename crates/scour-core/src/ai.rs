@@ -539,13 +539,14 @@ struct TriageQueue<'a> {
 }
 
 impl<'a> TriageQueue<'a> {
-    /// Excluded, protected and "never touch" items never even reach the AI.
+    /// Excluded, protected, "never touch" and app-owned items never even reach the AI.
     fn push(&mut self, target: Target<'a>, depth: usize) {
         let path = target.path();
         let masked = PathBuf::from(self.guard.anonymize_path(path));
         if depth <= self.max_depth
             && !self.guard.is_user_excluded(path)
             && self.guard.check_protected(path).is_none()
+            && !self.guard.is_app_storage(path)
             && find_keep_word(&masked, self.keep_words).is_none()
         {
             self.pending.push_back((target, depth));

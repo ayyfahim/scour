@@ -130,6 +130,12 @@ impl SafetyGuard {
         })
     }
 
+    /// Use another home folder than the current user's.
+    pub fn with_home_dir(mut self, home: PathBuf) -> Self {
+        self.home_dir = Some(home);
+        self
+    }
+
     pub fn with_exclusions(mut self, exclusions: Vec<PathBuf>) -> Self {
         self.user_exclusions = exclusions;
         self
@@ -297,8 +303,13 @@ impl SafetyGuard {
             return Some(ProtectionReason::VolumeOrProfileRoot);
         }
         if let Some(after_users) = rel.strip_prefix("\\users\\") {
-            if !after_users.is_empty() && !after_users.contains('\\') {
-                return Some(ProtectionReason::VolumeOrProfileRoot);
+            match after_users.split_once('\\') {
+                None => return Some(ProtectionReason::VolumeOrProfileRoot),
+                // The user's part of the Windows registry.
+                Some((_, file)) if file.starts_with("ntuser.") => {
+                    return Some(ProtectionReason::SystemProtectedTree("NTUSER.DAT".into()));
+                }
+                Some(_) => {}
             }
         }
 
@@ -310,6 +321,33 @@ impl SafetyGuard {
         }
 
         None
+    }
+
+    /// Where programs keep their own files: AppData, `~/Library`, and hidden folders such as
+    /// `~/.vscode`. Known-cache rules look there. The AI, which only sees names, must not judge it.
+    pub fn is_app_storage(&self, path: &Path) -> bool {
+        // Leftovers in the temp folder belong to no program.
+        if self.user_temp.as_ref().is_some_and(|t| is_at_or_below_path(path, Path::new(t))) {
+            return false;
+        }
+        let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        if text.split('\\').any(|seg| seg == "appdata") {
+            return true;
+        }
+        let in_home = match split_windows_volume_relative(&text) {
+            Some((_, rel)) => rel
+                .strip_prefix("\\users\\")
+                .and_then(|rest| rest.split_once('\\'))
+                .map(|(_, inside)| inside.to_string()),
+            None => None,
+        };
+        let in_home = in_home.or_else(|| {
+            let inside = path.strip_prefix(self.home_dir.as_ref()?).ok()?;
+            Some(inside.to_string_lossy().to_lowercase())
+        });
+        in_home.is_some_and(|p| {
+            p.starts_with('.') || (cfg!(target_os = "macos") && Path::new(&p).starts_with("library"))
+        })
     }
 
     /// Whether a folder with this name holds private app data (logins, saves), wherever it is.

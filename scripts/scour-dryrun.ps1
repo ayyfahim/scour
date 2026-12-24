@@ -220,6 +220,23 @@ function Get-CloudSyncRoots {
     return ,$roots.ToArray()
 }
 
+# A drive, C:\Users and a user's own folder are never cleaned as a whole. They are opened, and their
+# contents are looked at one by one.
+function Test-ScanContainer {
+    param([string]$PathStr)
+    return ($PathStr.TrimEnd('\') -match '^[A-Za-z]:(\\users(\\[^\\]+)?)?$')
+}
+
+# Where programs keep their own files. Known-cache rules look there; the AI must not judge it
+# (mirrors is_app_storage).
+function Test-AppStorage {
+    param([string]$PathStr)
+    # Leftovers in the temp folder belong to no program
+    $temp = Get-UserTempRoot
+    if ($temp -ne "" -and ((Get-ComparablePath -PathStr $PathStr) + "\").StartsWith($temp + "\")) { return $false }
+    return ($PathStr -match '\\appdata(\\|$)' -or $PathStr -match '^[A-Za-z]:\\users\\[^\\]+\\\.')
+}
+
 # Google Drive's G: looks like a normal disk, but reading a file there downloads it (mirrors is_cloud_drive)
 function Test-CloudDrive {
     param([string]$PathStr)
@@ -303,6 +320,9 @@ function Test-ScourProtectedPath {
     # Protect \Users and direct profile root \Users\<name>
     if ($normRel -eq "\users") { return $true }
     if ($segs.Count -eq 2 -and $segs[0] -eq "users") { return $true }
+
+    # The user's part of the Windows registry
+    if ($segs.Count -eq 3 -and $segs[0] -eq "users" -and $segs[2].StartsWith("ntuser.")) { return $true }
 
     # Protect Docker Desktop live state
     if ($normRel.Contains("\appdata\local\docker")) { return $true }
@@ -2275,7 +2295,7 @@ function Invoke-OptionalGeminiTriage {
             $pair = $queue.Dequeue()
             $node = $pair[0]
             if ($pair[1] -gt 5) { continue }
-            if ((Test-ScourUserExcluded -FullPath $node.Path) -or (Test-ScourProtectedPath -RawPath $node.Path)) { continue }
+            if ((Test-ScourUserExcluded -FullPath $node.Path) -or (Test-ScourProtectedPath -RawPath $node.Path) -or (Test-AppStorage -PathStr $node.Path)) { continue }
             if ((Find-KeepWord -PathStr $node.Anon -KeepWords $keepWords) -ne "") { continue }
             if ($seen.ContainsKey($node.Anon)) { $later += ,$pair; continue }
             $seen[$node.Anon] = $true
@@ -2486,12 +2506,31 @@ foreach ($root in $targetRoots) {
         continue
     }
     Write-Host "  Scanning $root ..." -ForegroundColor Gray
-    # If scanning a volume root (e.g. D:\), walk its non-protected top-level children safely
-    $trimmedRoot = $root.TrimEnd('\')
-    if ($trimmedRoot.Length -eq 2 -and $trimmedRoot[1] -eq ':') {
+    $scanQueue = New-Object 'System.Collections.Generic.Queue[string]'
+    $scanQueue.Enqueue($root)
+    while ($scanQueue.Count -gt 0) {
+        $curRoot = $scanQueue.Dequeue()
+        if (-not (Test-ScanContainer -PathStr $curRoot)) {
+            [void](Invoke-ScourWalkDir `
+                -DirPath $curRoot `
+                -Depth 0 `
+                -MaxDepthLimit $MaxDepth `
+                -MinFolderBytes $minFolderBytes `
+                -MinLargeFileBytes $minFolderBytes `
+                -MinCandidateBytes $minCandidateBytes `
+                -DevMinAgeDays $DevArtifactMinAgeDays `
+                -CloudRoots $cloudRoots `
+                -Stats $stats `
+                -FolderSummaries $folderSummaries `
+                -VideoProbes $videoProbes `
+                -AmbiguousVideos $ambiguousVideos `
+                -ClaimedSet $claimedSet `
+                -Layer2List $layer2)
+            continue
+        }
+        if (Test-ScourUserExcluded -FullPath $curRoot) { $stats.skipped_protected++; continue }
         try {
-            $rdi = New-Object System.IO.DirectoryInfo($trimmedRoot + "\")
-            # Files lying directly in the drive root
+            $rdi = New-Object System.IO.DirectoryInfo($curRoot.TrimEnd('\') + "\")
             foreach ($rf in $rdi.EnumerateFiles()) {
                 $ra = [int]$rf.Attributes
                 if (($ra -band $ATTR_CLOUD_PLACEHOLDER_MASK) -ne 0) { $stats.skipped_cloud_placeholders++; continue }
@@ -2507,41 +2546,11 @@ foreach ($root in $targetRoots) {
             foreach ($child in $rdi.EnumerateDirectories()) {
                 if (([int]$child.Attributes -band $ATTR_REPARSE_POINT) -ne 0) {
                     $stats.skipped_reparse_or_symlink++
-                    continue
+                } else {
+                    $scanQueue.Enqueue($child.FullName)
                 }
-                [void](Invoke-ScourWalkDir `
-                    -DirPath $child.FullName `
-                    -Depth 0 `
-                    -MaxDepthLimit $MaxDepth `
-                    -MinFolderBytes $minFolderBytes `
-                    -MinLargeFileBytes $minFolderBytes `
-                    -MinCandidateBytes $minCandidateBytes `
-                    -DevMinAgeDays $DevArtifactMinAgeDays `
-                    -CloudRoots $cloudRoots `
-                    -Stats $stats `
-                    -FolderSummaries $folderSummaries `
-                    -VideoProbes $videoProbes `
-                    -AmbiguousVideos $ambiguousVideos `
-                    -ClaimedSet $claimedSet `
-                    -Layer2List $layer2)
             }
         } catch { $stats.skipped_errors++ }
-    } else {
-        [void](Invoke-ScourWalkDir `
-            -DirPath $root `
-            -Depth 0 `
-            -MaxDepthLimit $MaxDepth `
-            -MinFolderBytes $minFolderBytes `
-            -MinLargeFileBytes $minFolderBytes `
-            -MinCandidateBytes $minCandidateBytes `
-            -DevMinAgeDays $DevArtifactMinAgeDays `
-            -CloudRoots $cloudRoots `
-            -Stats $stats `
-            -FolderSummaries $folderSummaries `
-            -VideoProbes $videoProbes `
-            -AmbiguousVideos $ambiguousVideos `
-            -ClaimedSet $claimedSet `
-            -Layer2List $layer2)
     }
 }
 $scanAndLayer2Ms = $phaseSw.ElapsedMilliseconds

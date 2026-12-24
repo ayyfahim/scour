@@ -230,12 +230,13 @@ fn hard_links_count_once_in_a_cache() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path().join("LinkedCache");
     tag(&dir);
+    write(&dir.join("blob.bin"), 100_000);
     for n in 0..5 {
         fs::hard_link(dir.join("blob.bin"), dir.join(format!("copy{n}.bin"))).unwrap();
     }
     let report = scan(tmp.path());
     let hit = report.candidates.iter().find(|c| c.path == dir).unwrap();
-    assert!(hit.size_bytes < 2 * 8192, "{}", hit.size_bytes);
+    assert!(hit.size_bytes < 2 * 100_000, "{}", hit.size_bytes);
     assert_eq!(report.stats.deduplicated_hardlinks, 5);
 }
 
@@ -377,4 +378,54 @@ fn unknown_app_caches_are_found_four_levels_deep_but_not_private_folders() {
     assert!(dirs.contains(&cache), "{dirs:?}");
     assert!(!dirs.contains(&local), "AppData itself is never a cache");
     assert!(!dirs.iter().any(|d| d.ends_with("Login Data")));
+}
+
+#[test]
+fn a_users_own_folder_is_opened_but_never_offered_itself() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("me");
+    tag(&home.join("Downloads").join("OldCache"));
+    write(&home.join("Private").join("notes.bin"), 8192);
+    write(&home.join("big.bin"), 8192);
+    let guard = SafetyGuard::default()
+        .with_exclusions(vec![home.join("Private")])
+        .with_home_dir(home.clone());
+    assert!(guard.check_protected(&home).is_some());
+    let cfg = ScanConfig {
+        roots: vec![home.clone()],
+        min_folder_size_bytes: 1024,
+        min_large_file_bytes: 1024,
+        min_candidate_bytes: 1024,
+        ..Default::default()
+    };
+    let engine = ScourEngine {
+        guard,
+        quarantine: QuarantineManager::default(),
+    };
+    let report = engine.scan(&cfg, false).unwrap();
+    let paths: Vec<_> = report.candidates.iter().map(|c| c.path.clone()).collect();
+    assert_eq!(paths, [home.join("Downloads").join("OldCache")]);
+    assert_eq!(report.top_level_dirs, [home.join("Downloads")]);
+    assert_eq!(report.loose_files.len(), 1);
+}
+
+#[test]
+fn the_ai_never_judges_where_programs_keep_their_files() {
+    let guard = SafetyGuard::default();
+    for path in [
+        r"C:\Users\Me\AppData\Local\SomeApp",
+        r"C:\Users\Me\AppData",
+        r"C:\Users\Me\.vscode\extensions",
+        r"D:\Old PC\Users\Me\AppData\Roaming",
+    ] {
+        assert!(guard.is_app_storage(Path::new(path)), "{path}");
+    }
+    for path in [
+        r"C:\Users\Me\Downloads\.hidden",
+        r"D:\Projects\shop\.next",
+        r"C:\Users\Me\Videos",
+    ] {
+        assert!(!guard.is_app_storage(Path::new(path)), "{path}");
+    }
+    assert!(blocked(&guard, r"C:\Users\Me\NTUSER.DAT"));
 }
