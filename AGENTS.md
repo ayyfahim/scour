@@ -85,6 +85,10 @@ The project owner tests Scour on their Windows machine **without compiling Rust/
 * It MUST ALWAYS stay:
   * **100% read-only dry-run** (never deletes or moves user files; only saves one anonymized JSON report `scour-dryrun-report.json` that the user can share back for debugging/verification).
  
+* **100% compatible with built-in Windows PowerShell 5.1** (no PowerShell 7-only syntax like `??`, `?:`, `&&`, or `||`, so it runs immediately on any stock Windows 10/11 PC with zero installs).
+  * **Username-anonymized** (`C:\Users\Name` -> `C:\Users\%USER%`) in its JSON output so reports are safe to share.
+* **Lockstep Maintenance Rule:** Whenever you add or fix detection logic, safety rules, cache fingerprints, or video heuristics in `crates/scour-core`, **update `scripts/scour-dryrun.ps1` in the same PR/commit** so the user can test the exact new behavior on Windows right away just by downloading and running the script.
+ 
 
 ---
 
@@ -96,6 +100,4 @@ First, we will have an initial reason where Windows caching mostly happens, like
 Then we have to do something like make a rule book, right, for the user. Let's, for example, say there are lots of big video files on my drive, and obviously you don't know what videos are there except me, right? I know those videos are YouTube projects, and I have definitely uploaded all of them, so I don't need them, but the AI doesn't know.
 What should we do in this case? How can you use the decision model in this case? In the rule book, the user can write, "I have many YouTube videos. I don't need them. They are scattered around this drive." The decision model will decide, "Is this really a YouTube video?" Obviously, it can't watch. I know the Gemini decision model can watch, but that would be very costly.
 I think it's just the file name and directory name. Also, for some cases, I don't want every file. Let's say a software has many DLL files. I don't want to feed every DLL file name to the AI, so basically it will go directory by directory. I have a directory inside Program Files, C:\Program Files, and here I have a folder named Adobe Photoshop. Now this information is already enough, but the decision is mostly on the decision model to go deeper. Yes, we should go deeper. No, we shouldn't. You get what I'm saying?`
-  * **100% compatible with built-in Windows PowerShell 5.1** (no PowerShell 7-only syntax like `??`, `?:`, `&&`, or `||`, so it runs immediately on any stock Windows 10/11 PC with zero installs).
-  * **Username-anonymized** (`C:\Users\Name` -> `C:\Users\%USER%`) in its JSON output so reports are safe to share.
-* **Lockstep Maintenance Rule:** Whenever you add or fix detection logic, safety rules, cache fingerprints, or video heuristics in `crates/scour-core`, **update `scripts/scour-dryrun.ps1` in the same PR/commit** so the user can test the exact new behavior on Windows right away just by downloading and running the script.
+
