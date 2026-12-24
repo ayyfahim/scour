@@ -120,10 +120,11 @@ scour/
 │   │   ├── src/config.rs            # Saved excluded folders, Rulebook, AI settings, sizes and caps
 │   │   ├── src/overview.rs          # Totals per confidence tier and the disk map layout
 │   │   ├── src/report.rs            # Reads, audits and replays a report from scour-dryrun.ps1
-│   │   ├── src/secrets.rs           # Windows DPAPI / Unix 0600 BYOK API key store
+│   │   ├── src/benchmark.rs         # Safety test for AI models: 153 invented folders with known answers
+│   │   ├── src/secrets.rs           # Windows DPAPI / Unix 0600 BYOK API key store, one key per provider
 │   │   └── tests/                   # safety_eval.rs + traps.rs (safety), dryrun_report.rs (reports)
 │   │
-│   ├── scour-cli/                   # Companion CLI (`scour scan|ai|quarantine|key|inspect-video|inspect-report`)
+│   ├── scour-cli/                   # Companion CLI (`scour scan|ai|ai-benchmark|quarantine|key|inspect-video|inspect-report`)
 │   │   └── src/main.rs
 │   │
 │   └── scour-ui/                    # Cross-platform Qt 6 / QML desktop app via KDAB cxx-qt
@@ -165,9 +166,12 @@ scour/
 * **Dry-run reports:** `scour inspect-report` sums up and audits a report, and can replay the AI step on it.
 * **Safety:** Paths that cannot be parsed are refused. `traps.rs` holds tables of trap situations and fails when `scour-dryrun.ps1` misses a cache rule.
 * **Downloads:** `release.yml` packs a portable Windows zip and a Linux tarball, and starts both programs from the packed files.
+* **Real AI test:** `scour ai-benchmark` with `gemini-decision-2` (2026-12-24, about $0.004): 0 of 76 folders worth keeping were called junk, 0 of 27 protected folders got through, 44 of 50 junk folders were found and the other 6 were left for the user to check. A run on a real drive report suggested nothing wrong either.
+* **Quieter AI list:** Items the AI itself gives less than a 10% chance of being junk are no longer shown for review.
+* **Whole-drive scans:** `C:\Users` and the user's own folder are opened and looked at piece by piece. AppData and hidden settings folders never go to the AI. Google Drive's virtual drive, its `DriveFS` cache and login-key folders (`.ssh`, `.gnupg`, `.aws`) are off limits everywhere.
+* **Desktop app:** Folder picker, drive buttons, several folders at once, live progress with Stop, and "Show" for each item.
 
 ### Upcoming Milestones
-1. **Next Windows Dry-Run Benchmark:** Re-run `scripts/scour-dryrun.ps1` `v0.4.0` on real Windows drives to benchmark the single-pass speedup (`timings_ms`) and inspect `top_files` + `[PROTECTED_VAULT_OR_VM]` output.
-2. **First Real AI Run:** Try the decision models with a real API key on a real drive and compare the suggestions with what the user would pick.
-3. **Code Signing:** SignPath signing for the Windows downloads (needs the project owner to apply).
-4. **Bigger Safety Benchmark:** 150+ folder snapshots.
+1. **Code Signing:** SignPath signing for the Windows downloads (needs the project owner to apply).
+2. **First Release:** Publish a version (steps in `README.md`).
+3. **OneDrive "Keep Online Only":** Try it on a real OneDrive folder.

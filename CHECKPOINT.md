@@ -3,9 +3,9 @@
 > Updated automatically at the end of every work cycle so scheduled runs always resume cleanly from the latest verified state.
 
 ## Current Checkpoint
-- **Last updated:** 2026-12-23
-- **Status:** M1 to M7 are finished, plus the disk map. `scripts/scour-dryrun.ps1` is at `v0.4.0`.
-- **Not tested yet:** the AI on real folders (one small call with a made-up folder worked), and "Keep Online Only" on a real OneDrive folder.
+- **Last updated:** 2026-12-24
+- **Status:** M1 to M9 are finished, plus the disk map. `scripts/scour-dryrun.ps1` is at `v0.5.0`.
+- **Not tested yet:** "Keep Online Only" on a real OneDrive folder.
 - **Processed user dry-run reports:**
   - `/home/antigravity/upload/a48cd830-e5a6-49a0-ad76-37c9ae80c927/scour-dryrun-report.json` (`C:\` default folders + AppData)
   - `/home/antigravity/upload/0108a781-41df-4919-b0f7-9c8220be76d9/scour-dryrun-report.json` (Full `D:\`, 465.8 GB / 356,352 files)
@@ -34,6 +34,8 @@
 - [x] **M5** Safety tests for 50+ situations (`safety_eval.rs`, `traps.rs`)
 - [x] **M6** Video frames without ffmpeg on Windows, length and picture size from headers
 - [x] **M7** Windows zip and Linux tarball (`release.yml`)
+- [x] **M8** AI safety test with 153 invented folders (`scour ai-benchmark`)
+- [x] **M9** First real AI run, whole-drive scans, folder picker, live progress and Stop
 - [x] Disk map in the desktop app
 
 What comes next is listed under "Upcoming Milestones" in `PRODUCT.md`.

@@ -222,7 +222,7 @@ pub struct FileClue {
 impl FileClue {
     /// Length and picture size, such as `12m05s 1920x1080`, or empty when unknown.
     pub fn video_shape(&self) -> String {
-        let length = self.video_duration_secs.map(|secs| {
+        let length = self.video_duration_secs.filter(|s| *s >= 0.5).map(|secs| {
             let secs = secs.round() as u64;
             format!("{}m{:02}s", secs / 60, secs % 60)
         });

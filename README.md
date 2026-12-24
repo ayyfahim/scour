@@ -53,6 +53,8 @@ Or download both [`scripts/scour-dryrun.ps1`](scripts/scour-dryrun.ps1) and [`sc
 
 The script's report can be checked on any computer with `scour inspect-report scour-dryrun-report.json`. Add `--run-ai` to try your Rulebook on it without scanning again.
 
+To see how careful an AI model is before you trust it, run `scour ai-benchmark`. It asks about 153 invented folders with known answers, looks at nothing on your PC, and costs less than a cent with the default model.
+
 ---
 
 ## Install
@@ -91,7 +93,7 @@ scour/
 ├── rules/                  # Community TOML cache rules, protected paths & Rulebook presets
 ├── crates/
 │   ├── scour-core/         # 100% UI-agnostic Rust engine (scanner, safety, fingerprints, quarantine, video, AI)
-│   ├── scour-cli/          # Fast CLI (`scour scan`, `scour ai`, `scour quarantine`, `scour key`, `scour inspect-video`, `scour inspect-report`)
+│   ├── scour-cli/          # Fast CLI (`scour scan`, `scour ai`, `scour ai-benchmark`, `scour quarantine`, `scour key`, `scour inspect-video`, `scour inspect-report`)
 │   └── scour-ui/           # Native cross-platform Qt 6 / QML desktop GUI powered by KDAB cxx-qt
 └── .github/workflows/      # ci.yml (tests on every push) and release.yml (downloads)
 ```

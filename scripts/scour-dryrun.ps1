@@ -1025,7 +1025,7 @@ function Get-VideoContainerMeta {
 function Get-VideoShape {
     param([object]$Meta)
     $parts = @()
-    if ($null -ne $Meta.DurationSecs) {
+    if ($null -ne $Meta.DurationSecs -and $Meta.DurationSecs -ge 0.5) {
         $secs = [long][Math]::Round($Meta.DurationSecs, [System.MidpointRounding]::AwayFromZero)
         $parts += ("{0}m{1:00}s" -f [Math]::Floor($secs / 60), ($secs % 60))
     }
@@ -2240,7 +2240,8 @@ function Get-JudgedDecision {
         return @{ Action = "SUGGEST_CLEANUP"; Confidence = $p["suggest_cleanup"]; Reason = "The AI is $pct% sure this matches your Rulebook" }
     }
     $doubtful = (($p["suggest_cleanup"] + $p["review_required"]) -ge 0.40) -and ($keepP -lt 0.5)
-    if ($p["skip"] -ge $best -and -not $doubtful) { return @{ Action = "SKIP"; Confidence = $p["skip"]; Reason = "Keep" } }
+    $hopeless = ($p["suggest_cleanup"] -lt 0.10) -and ($keepP -gt 0.20)
+    if ($hopeless -or ($p["skip"] -ge $best -and -not $doubtful)) { return @{ Action = "SKIP"; Confidence = $p["skip"]; Reason = "Keep" } }
     $why = if ($keepP -gt 0.20) { "Might match your Rulebook ($pct%), but it could also be something to keep" } else { "Might match your Rulebook, but the AI is only $pct% sure" }
     return @{ Action = "REVIEW_REQUIRED"; Confidence = $p["suggest_cleanup"]; Reason = $why }
 }

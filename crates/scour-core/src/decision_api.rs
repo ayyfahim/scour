@@ -18,6 +18,8 @@ use serde_json::{json, Map, Value};
 const KEEP_VETO: f64 = 0.20;
 /// A "skip" this unsure is shown to the user for review instead.
 const DOUBTFUL_SKIP: f64 = 0.40;
+/// Below this chance of being junk, something that may be worth keeping is not worth asking about.
+const HOPELESS: f64 = 0.10;
 
 const SKIP: &str = "skip";
 const GO_DEEPER: &str = "go_deeper";
@@ -312,7 +314,9 @@ fn judge(odds: Option<Odds>, keep: Option<f64>) -> AiDecision {
         );
     }
     let doubtful = o.suggest + o.review >= DOUBTFUL_SKIP && keep < 0.5;
-    if o.skip >= best && !doubtful {
+    // On a real drive, half the "please check" list was things the AI itself gave a 3% chance.
+    let hopeless = o.suggest < HOPELESS && keep > KEEP_VETO;
+    if hopeless || (o.skip >= best && !doubtful) {
         return decide(FolderAction::Skip, o.skip, "Keep".into());
     }
     let reason = if keep > KEEP_VETO {
@@ -428,6 +432,9 @@ mod tests {
         assert_eq!(act(odds(0.5, 0.0, 0.3, 0.2), Some(0.1)), FolderAction::ReviewRequired);
         assert_eq!(act(odds(0.5, 0.0, 0.3, 0.2), Some(0.9)), FolderAction::Skip);
         assert_eq!(act(odds(0.9, 0.0, 0.05, 0.05), Some(0.1)), FolderAction::Skip);
+        // Hardly any chance of being junk: asking about it would only be noise.
+        assert_eq!(act(odds(0.4, 0.0, 0.03, 0.57), Some(0.6)), FolderAction::Skip);
+        assert_eq!(act(odds(0.4, 0.0, 0.12, 0.48), Some(0.6)), FolderAction::ReviewRequired);
         assert_eq!(act(None, Some(0.0)), FolderAction::ReviewRequired);
     }
 }
