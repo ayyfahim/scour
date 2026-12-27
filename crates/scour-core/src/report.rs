@@ -3,7 +3,7 @@
 
 use crate::ai::{run_hierarchical_triage, AiBackend, AiTriageResult};
 use crate::rulebook::never_touch_words;
-use crate::safety::{find_keep_word, is_at_or_below_path, SafetyGuard};
+use crate::safety::{find_keep_word, is_at_or_below_path, ProtectionReason, SafetyGuard};
 use crate::types::{CostBudget, FileClue, FolderSummary};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const SCHEMA: &str = "scour-dryrun/v1";
+const LEFTOVERS: &str = "Leftovers";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -26,6 +27,9 @@ pub struct DryRunReport {
     pub layer1_known_rules: Vec<ReportItem>,
     pub layer2_structural_fingerprints: Vec<ReportItem>,
     pub layer4_orphan_appdata: Vec<ReportItem>,
+    pub layer5_leftovers: Vec<ReportItem>,
+    /// Found but not offered, with the reason. Missing in reports before script version 0.6.0.
+    pub held_back: Vec<ReportItem>,
     pub top_folder_summaries: Vec<ReportFolder>,
     pub tier1_video_probes: Vec<ReportVideo>,
     pub tier3_ambiguous_videos: Vec<ReportVideo>,
@@ -125,6 +129,7 @@ impl DryRunReport {
             ("Known Rule", &self.layer1_known_rules),
             ("Cache Fingerprint", &self.layer2_structural_fingerprints),
             ("Orphaned AppData", &self.layer4_orphan_appdata),
+            (LEFTOVERS, &self.layer5_leftovers),
         ]
         .into_iter()
         .flat_map(|(label, items)| items.iter().map(move |i| (label, i)))
@@ -140,11 +145,14 @@ impl DryRunReport {
         let guard = SafetyGuard::default();
         for (label, item) in self.finds() {
             let path = Path::new(&item.anonymized_path);
-            // The script may offer programs left in Temp; it checks what is inside by itself.
+            // The script may offer programs left in Temp and replaced program versions; it checks
+            // what is inside by itself.
             let reason = guard.check_protected(path).or_else(|| {
-                guard
-                    .check_appdata_guard(path)
-                    .filter(|_| !is_temp_item(&item.anonymized_path))
+                guard.check_appdata_guard(path).filter(|reason| {
+                    let is_program = *reason
+                        == ProtectionReason::AppDataNeverTouchExtension("exe".to_string());
+                    !is_temp_item(&item.anonymized_path) && !(label == LEFTOVERS && is_program)
+                })
             });
             if let Some(reason) = reason {
                 out.push(format!(
@@ -167,6 +175,7 @@ impl DryRunReport {
         let paths = self
             .finds()
             .map(|(_, i)| &i.anonymized_path)
+            .chain(self.held_back.iter().map(|h| &h.anonymized_path))
             .chain(self.top_folder_summaries.iter().map(|f| &f.anonymized_path))
             .chain(self.tier1_video_probes.iter().map(|v| &v.anonymized_path));
         let named = paths.filter(|p| shows_username(p)).count();

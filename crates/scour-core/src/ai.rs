@@ -1,6 +1,6 @@
 //! Hierarchical BYOK AI decision engine.
 //!
-//! Prefers *decision models* (Gemini `decisions`, OpenAI `decisions`), which answer fixed
+//! Prefers *decision models* (Gemini, OpenAI or OpenRouter `decisions`), which answer fixed
 //! multiple-choice questions with probabilities (see `decision_api.rs`). Any chat model, including
 //! local Ollama / LM Studio, works too through a JSON prompt.
 //!
@@ -8,6 +8,7 @@
 //! - Direct client-to-API calls using the user's own API key (zero middleman servers).
 //! - Sends anonymized 1-line folder summaries in batches (`SKIP` / `GO_DEEPER` / `SUGGEST_CLEANUP` /
 //!   `REVIEW_REQUIRED`), respecting strict `CostBudget` call, depth, and USD caps.
+//! - Biggest items first, so a tight budget goes to what frees the most space.
 //! - Zero-trust post-filter: every AI cleanup suggestion is re-checked against `SafetyGuard`
 //!   and NEVER auto-selected for deletion.
 //! - Optional multimodal Tier 2 visual inspection sends only a ~50 KB 2x3 JPEG contact sheet.
@@ -19,14 +20,15 @@ use crate::rulebook::never_touch_words;
 use crate::safety::{find_keep_word, SafetyGuard};
 use crate::types::{
     AiDecision, CleanupCandidate, Confidence, CostBudget, DetectionLayer, FileClue, FolderAction,
-    FolderSummary,
+    FolderSummary, ScanReport,
 };
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
@@ -35,6 +37,8 @@ use uuid::Uuid;
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-decision-2";
 /// Default OpenAI model that supports the Decisions API.
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6-luna";
+/// Default OpenRouter model. Any decision model from its catalogue works, such as `typesafe/jev-1.16`.
+pub const DEFAULT_OPENROUTER_MODEL: &str = "google/gemini-decision-2";
 /// Default local model (chat, through Ollama).
 pub const DEFAULT_OLLAMA_MODEL: &str = "qwen2.5:7b";
 
@@ -52,8 +56,11 @@ const IMAGE_TOKENS: usize = 1_200;
 #[serde(rename_all = "snake_case")]
 pub enum AiProvider {
     Gemini,
-    /// Covers OpenAI, OpenRouter, local Ollama (`http://localhost:11434/v1`), and LM Studio.
+    /// Covers OpenAI, chat models on OpenRouter, local Ollama (`http://localhost:11434/v1`), and
+    /// LM Studio.
     OpenAiCompatible,
+    /// The decision models of many makers, through one key.
+    OpenRouter,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +109,7 @@ impl AiConfig {
                     .is_none_or(|u| u.starts_with("https://api.openai.com/"));
                 (official && model.starts_with("gpt-6-luna")).then_some(DecisionDialect::OpenAi)
             }
+            AiProvider::OpenRouter => Some(DecisionDialect::OpenRouter),
         }
     }
 
@@ -327,6 +335,7 @@ impl HttpAiBackend {
             .unwrap_or(match self.config.provider {
                 AiProvider::Gemini => "https://generativelanguage.googleapis.com/v1beta",
                 AiProvider::OpenAiCompatible => "https://api.openai.com/v1",
+                AiProvider::OpenRouter => "https://openrouter.ai/api/v1",
             })
             .trim_end_matches('/')
     }
@@ -340,15 +349,24 @@ impl HttpAiBackend {
                 "Gemini API key is required (set SCOUR_API_KEY / GEMINI_API_KEY or save via settings)"
             ),
             AiProvider::Gemini => req.header("x-goog-api-key", key),
+            AiProvider::OpenRouter if key.is_empty() => bail!(
+                "OpenRouter API key is required (set SCOUR_API_KEY / OPENROUTER_API_KEY or save via settings)"
+            ),
             AiProvider::OpenAiCompatible if key.is_empty() => req,
-            AiProvider::OpenAiCompatible => req.bearer_auth(key),
+            AiProvider::OpenAiCompatible | AiProvider::OpenRouter => req.bearer_auth(key),
         };
 
-        let resp = req.send().context("Could not reach the AI provider")?;
+        let resp = req.send().map_err(|err| {
+            anyhow::Error::new(TemporaryFailure(format!("Could not reach the AI provider: {err}")))
+        })?;
         let status = resp.status();
         if !status.is_success() {
             let text: String = resp.text().unwrap_or_default().chars().take(400).collect();
-            bail!("AI provider error ({status}): {text}");
+            let message = format!("AI provider error ({status}): {text}");
+            if status.as_u16() == 429 || status.is_server_error() {
+                return Err(TemporaryFailure(message).into());
+            }
+            bail!(message);
         }
         resp.json().context("AI provider sent an unreadable answer")
     }
@@ -357,6 +375,21 @@ impl HttpAiBackend {
         self.post_json(&format!("{}/decisions", self.base_url()), body)
     }
 }
+
+/// Worth one more try: too many requests, a server problem, or no answer at all.
+#[derive(Debug)]
+pub struct TemporaryFailure(pub String);
+
+impl std::fmt::Display for TemporaryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TemporaryFailure {}
+
+/// Pause before the second try.
+const RETRY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
 
 #[derive(Debug, Deserialize)]
 struct DecisionEnvelope {
@@ -367,7 +400,7 @@ impl AiBackend for HttpAiBackend {
     fn decide_folders(&self, system_prompt: &str, user_prompt: &str) -> Result<Vec<AiDecision>> {
         let raw = match self.config.provider {
             AiProvider::Gemini => self.call_gemini(system_prompt, user_prompt, None)?,
-            AiProvider::OpenAiCompatible => {
+            AiProvider::OpenAiCompatible | AiProvider::OpenRouter => {
                 self.call_openai_compat(system_prompt, user_prompt, None)?
             }
         };
@@ -386,7 +419,7 @@ impl AiBackend for HttpAiBackend {
         }
         let raw = match self.config.provider {
             AiProvider::Gemini => self.call_gemini(system_prompt, user_prompt, Some(jpeg_bytes))?,
-            AiProvider::OpenAiCompatible => {
+            AiProvider::OpenAiCompatible | AiProvider::OpenRouter => {
                 self.call_openai_compat(system_prompt, user_prompt, Some(jpeg_bytes))?
             }
         };
@@ -434,7 +467,7 @@ For EACH line, choose exactly ONE action:
 - "SKIP": Important personal data, installed software (.dll/.exe/.pak), games, system files, or anything protected by the Rulebook.
 - "GO_DEEPER": Mixed or parent directory that likely contains cleanable subfolders or large files matching the Rulebook, so we should inspect its children next. Never use this for a [FILE] line.
 - "SUGGEST_CLEANUP": ONLY when the ENTIRE folder (or that one file) clearly and unambiguously matches a cleanup rule in the user's Rulebook AND does not violate any "Never touch" rule (confidence must be >= 0.85).
-- "REVIEW_REQUIRED": Might match the Rulebook, or contains ambiguous large files that the user should inspect manually.
+- "REVIEW_REQUIRED": Might match the Rulebook, or contains ambiguous large files that the user should inspect manually. Also for clear leftovers the Rulebook does not mention: caches, build output, old versions, duplicates, failed tests.
 
 GOLDEN SAFETY RULES:
 - When in ANY doubt, choose "SKIP" or "REVIEW_REQUIRED" — NEVER "SUGGEST_CLEANUP".
@@ -465,6 +498,13 @@ impl Target<'_> {
         match self {
             Target::Folder(f) => &f.path,
             Target::File { clue, .. } => &clue.path,
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            Target::Folder(f) => f.total_size_bytes,
+            Target::File { clue, .. } => clue.size_bytes,
         }
     }
 
@@ -529,13 +569,50 @@ fn confidence_of(decision: &AiDecision) -> Confidence {
     }
 }
 
+/// What the rules already found, so the AI is not asked twice and knows what they suspect.
+#[derive(Debug, Clone, Default)]
+pub struct RuleHints {
+    /// Offered for sure, or held back with a reason. Nothing at or below these is asked about.
+    pub settled: HashSet<PathBuf>,
+    /// Short suspicions, such as "may be old backup". Never put a path or a name in here.
+    pub notes: HashMap<PathBuf, String>,
+}
+
+impl RuleHints {
+    pub fn from_report(report: &ScanReport) -> Self {
+        let mut hints = Self::default();
+        for c in &report.candidates {
+            if c.confidence == Confidence::ReviewRequired {
+                let note = format!("may be {}", c.category.replace('_', " "));
+                hints.notes.insert(c.path.clone(), note);
+            } else {
+                hints.settled.insert(c.path.clone());
+            }
+        }
+        for h in &report.held_back {
+            // For these two the Rulebook can still make the difference.
+            let note = if h.reason.starts_with("Exact copy") {
+                "exact copy of another file"
+            } else if h.reason.starts_with("Python environment") {
+                "Python environment that may be hard to rebuild"
+            } else {
+                hints.settled.insert(h.path.clone());
+                continue;
+            };
+            hints.notes.insert(h.path.clone(), note.to_string());
+        }
+        hints
+    }
+}
+
 /// The queue plus the local rules for what may enter it.
 struct TriageQueue<'a> {
     folders: &'a BTreeMap<PathBuf, FolderSummary>,
     guard: &'a SafetyGuard,
     keep_words: &'a [String],
+    hints: &'a RuleHints,
     max_depth: usize,
-    pending: VecDeque<(Target<'a>, usize)>,
+    pending: Vec<(Target<'a>, usize)>,
 }
 
 impl<'a> TriageQueue<'a> {
@@ -544,12 +621,13 @@ impl<'a> TriageQueue<'a> {
         let path = target.path();
         let masked = PathBuf::from(self.guard.anonymize_path(path));
         if depth <= self.max_depth
+            && !path.ancestors().any(|p| self.hints.settled.contains(p))
             && !self.guard.is_user_excluded(path)
             && self.guard.check_protected(path).is_none()
             && !self.guard.is_app_storage(path)
             && find_keep_word(&masked, self.keep_words).is_none()
         {
-            self.pending.push_back((target, depth));
+            self.pending.push((target, depth));
         }
     }
 
@@ -585,6 +663,31 @@ pub fn run_hierarchical_triage(
     budget: &CostBudget,
     guard: &SafetyGuard,
 ) -> Result<AiTriageResult> {
+    let hints = RuleHints::default();
+    run_triage_with_hints(
+        backend,
+        folders,
+        top_level_dirs,
+        loose_files,
+        rulebook,
+        budget,
+        guard,
+        &hints,
+    )
+}
+
+/// Like `run_hierarchical_triage`, and also makes use of what the rules found.
+#[allow(clippy::too_many_arguments)]
+pub fn run_triage_with_hints(
+    backend: &dyn AiBackend,
+    folders: &BTreeMap<PathBuf, FolderSummary>,
+    top_level_dirs: &[PathBuf],
+    loose_files: &[FileClue],
+    rulebook: &str,
+    budget: &CostBudget,
+    guard: &SafetyGuard,
+    hints: &RuleHints,
+) -> Result<AiTriageResult> {
     let mut stats = AiRunStats::default();
     let mut candidates = Vec::new();
     let mut error = None;
@@ -595,8 +698,9 @@ pub fn run_hierarchical_triage(
         folders,
         guard,
         keep_words: &keep_words,
+        hints,
         max_depth: budget.max_depth,
-        pending: VecDeque::new(),
+        pending: Vec::new(),
     };
     for root in top_level_dirs {
         queue.push_folder(root, 0);
@@ -605,43 +709,54 @@ pub fn run_hierarchical_triage(
         queue.push(Target::File { clue, neighbors: &[] }, 0);
     }
 
-    while !queue.pending.is_empty() {
+    'run: while !queue.pending.is_empty() {
         let mut batch = TriageBatch {
             rulebook: rulebook.to_string(),
             items: Vec::new(),
         };
         let mut waiting: HashMap<String, (Target, usize)> = HashMap::new();
-        let mut same_name = Vec::new();
-        while batch.items.len() < budget.max_folders_per_batch.max(1) {
-            let Some((target, depth)) = queue.pending.pop_front() else {
-                break;
-            };
-            let item = target.item(guard, now);
+        let mut later = Vec::new();
+        queue.pending.sort_by_key(|(target, _)| Reverse(target.size()));
+        for (target, depth) in std::mem::take(&mut queue.pending) {
+            if batch.items.len() >= budget.max_folders_per_batch.max(1) {
+                later.push((target, depth));
+                continue;
+            }
+            let mut item = target.item(guard, now);
+            if let Some(note) = hints.notes.get(target.path()) {
+                item.line.push_str(&format!(" | scan note: {note}"));
+            }
             // Two real paths can look identical once the username is masked. Never ask about both
             // in one request, or an answer could be applied to the wrong one.
             if waiting.contains_key(&item.anonymized_path) {
-                same_name.push((target, depth));
+                later.push((target, depth));
                 continue;
             }
             waiting.insert(item.anonymized_path.clone(), (target, depth));
             batch.items.push(item);
         }
-        queue.pending.extend(same_name);
+        queue.pending = later;
 
         let call_usd = backend.estimate_batch_usd(&batch);
-        if !budget.allows(&stats, call_usd) {
-            stats.budget_exhausted = true;
-            break;
-        }
-        stats.estimated_usd += call_usd;
-        stats.api_calls_made += 1;
-
-        let decisions = match backend.decide_batch(&batch) {
-            Ok(decisions) => decisions,
-            Err(err) if stats.api_calls_made == 1 => return Err(err),
-            Err(err) => {
-                error = Some(format!("{err:#}"));
-                break;
+        let mut tried_before = false;
+        let decisions = loop {
+            if !budget.allows(&stats, call_usd) {
+                stats.budget_exhausted = true;
+                break 'run;
+            }
+            stats.estimated_usd += call_usd;
+            stats.api_calls_made += 1;
+            match backend.decide_batch(&batch) {
+                Ok(decisions) => break decisions,
+                Err(err) if !tried_before && err.is::<TemporaryFailure>() => {
+                    tried_before = true;
+                    std::thread::sleep(RETRY_WAIT);
+                }
+                Err(err) if stats.folders_evaluated == 0 => return Err(err),
+                Err(err) => {
+                    error = Some(format!("{err:#}"));
+                    break 'run;
+                }
             }
         };
         stats.folders_evaluated += batch.items.len();
@@ -1135,6 +1250,71 @@ mod tests {
         assert!(run(&[], &broken).is_err());
     }
 
+    /// Fails with a temporary problem a few times, then answers "skip" to everything.
+    struct Shaky(std::cell::Cell<usize>, std::cell::RefCell<Vec<String>>);
+    impl AiBackend for Shaky {
+        fn decide_folders(&self, _: &str, _: &str) -> Result<Vec<AiDecision>> {
+            unreachable!()
+        }
+        fn decide_video_contact_sheet(&self, _: &str, _: &str, _: &[u8]) -> Result<AiDecision> {
+            unreachable!()
+        }
+        fn decide_batch(&self, batch: &TriageBatch) -> Result<Vec<AiDecision>> {
+            if self.0.get() > 0 {
+                self.0.set(self.0.get() - 1);
+                return Err(TemporaryFailure("busy".into()).into());
+            }
+            self.1.borrow_mut().extend(batch.items.iter().map(|i| i.line.clone()));
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn one_hiccup_is_retried_and_rule_finds_are_not_asked_again() {
+        let root = base();
+        let names = ["Small", "Big", "Sure", "Maybe"];
+        let folders: BTreeMap<_, _> = names
+            .iter()
+            .map(|n| {
+                let path = root.join(n);
+                let mut f = dummy_summary(path.to_str().unwrap(), vec![]);
+                if *n == "Big" {
+                    f.total_size_bytes *= 4;
+                }
+                (path, f)
+            })
+            .collect();
+        let top: Vec<_> = names.iter().map(|n| root.join(n)).collect();
+        let hints = RuleHints {
+            settled: [root.join("Sure")].into(),
+            notes: [(root.join("Maybe"), "may be old backup".to_string())].into(),
+        };
+        let run = |failures| {
+            let ai = Shaky(std::cell::Cell::new(failures), Default::default());
+            let res = run_triage_with_hints(
+                &ai,
+                &folders,
+                &top,
+                &[],
+                "Clean",
+                &CostBudget::default(),
+                &SafetyGuard::default(),
+                &hints,
+            );
+            (res, ai.1.into_inner())
+        };
+
+        let (res, asked) = run(1);
+        assert_eq!(res.unwrap().stats.api_calls_made, 2);
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        assert!(asked[0].contains("Big"), "biggest first: {asked:?}");
+        assert!(!asked.iter().any(|l| l.contains("Sure")));
+        assert!(asked
+            .iter()
+            .any(|l| l.contains("Maybe") && l.ends_with("scan note: may be old backup")));
+        assert!(run(2).0.is_err());
+    }
+
     #[test]
     fn spend_cap_is_checked_before_the_call() {
         let ai = Scripted::new(vec![]);
@@ -1179,5 +1359,7 @@ mod tests {
         assert_eq!(local.estimate_visual_usd(18, ""), 0.0);
         local.base_url = None;
         assert_eq!(local.decision_dialect(), Some(DecisionDialect::OpenAi));
+        local.provider = AiProvider::OpenRouter;
+        assert_eq!(local.decision_dialect(), Some(DecisionDialect::OpenRouter));
     }
 }

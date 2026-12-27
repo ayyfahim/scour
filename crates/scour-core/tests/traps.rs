@@ -407,6 +407,16 @@ fn a_users_own_folder_is_opened_but_never_offered_itself() {
     assert_eq!(paths, [home.join("Downloads").join("OldCache")]);
     assert_eq!(report.top_level_dirs, [home.join("Downloads")]);
     assert_eq!(report.loose_files.len(), 1);
+
+    // With the normal limits, a loose file counts from 10 MB on.
+    let trace = home.join("trace.gz");
+    fs::File::create(&trace).unwrap().set_len(11 * 1024 * 1024).unwrap();
+    let cfg = ScanConfig {
+        roots: vec![home],
+        ..Default::default()
+    };
+    let loose = engine.scan(&cfg, false).unwrap().loose_files;
+    assert_eq!(loose.iter().map(|f| &f.path).collect::<Vec<_>>(), [&trace]);
 }
 
 #[test]

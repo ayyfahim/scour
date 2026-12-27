@@ -52,9 +52,17 @@ checks)      Chromium magic,        cross-check ->
                 │
                 ▼
 ┌──────────────────────────────────────────────────────────┐
+│ Layer 5: Leftovers (review only) + "Held back" list      │
+│ • Old app versions, used downloads, copies, work folders │
+│ • In use / recent / protected items: shown with a reason │
+└───────────────┬──────────────────────────────────────────┘
+                │
+                ▼
+┌──────────────────────────────────────────────────────────┐
 │ Step 2: Hierarchical BYOK AI Triage (Folders >= 50 MB)   │
 │ • Anonymizes username (%USER%), skips user exclusions    │
-│ • Batches 1-line folder summaries + neighbor clues       │
+│ • Batches 1-line folder summaries, biggest first         │
+│ • Skips what the rules settled, passes on their hints    │
 │ • AI picks: SKIP | GO_DEEPER | SUGGEST_CLEANUP | REVIEW  │
 │ • Enforces hard max API-call & max USD budget caps       │
 │ • Zero-trust SafetyGuard post-filter rejects bad outputs │
@@ -111,10 +119,11 @@ scour/
 │   │   ├── src/rules.rs             # Layer 1 TOML rule loader & evaluator
 │   │   ├── src/fingerprints.rs      # Layer 2 byte-verified cache & dev/game artifact detectors
 │   │   ├── src/orphans.rs           # Layer 4 Windows Registry + Program Files AppData orphan detector
+│   │   ├── src/leftovers.rs         # Layer 5 old versions, downloads, copies, work folders + installed program sizes
 │   │   ├── src/quarantine.rs        # Same-drive _ScourQuarantine, JSON manifest, restore, purge, OneDrive "online only"
 │   │   ├── src/video.rs             # Tier 1 MP4/MOV/MKV header reader, ambiguity check, finding ffmpeg
 │   │   ├── src/frames.rs            # Tier 2 frames (ffmpeg or Windows Media Foundation) -> 2x3 JPEG sheet
-│   │   ├── src/ai.rs                # Hierarchical BYOK engine (Gemini / OpenAI / Ollama) + visual video triage
+│   │   ├── src/ai.rs                # Hierarchical BYOK engine (Gemini / OpenAI / OpenRouter / Ollama) + visual video triage
 │   │   ├── src/decision_api.rs      # Gemini + OpenAI Decisions API requests, answers and confidence thresholds
 │   │   ├── src/rulebook.rs          # Rulebook presets + "never touch" names enforced in code
 │   │   ├── src/config.rs            # Saved excluded folders, Rulebook, AI settings, sizes and caps
@@ -170,6 +179,8 @@ scour/
 * **Quieter AI list:** Items the AI itself gives less than a 10% chance of being junk are no longer shown for review.
 * **Whole-drive scans:** `C:\Users` and the user's own folder are opened and looked at piece by piece. AppData and hidden settings folders never go to the AI. Google Drive's virtual drive, its `DriveFS` cache and login-key folders (`.ssh`, `.gnupg`, `.aws`) are off limits everywhere.
 * **Desktop app:** Folder picker, drive buttons, several folders at once, live progress with Stop, and "Show" for each item.
+* **Leftovers and "held back" (script v0.6.0):** Compared with a hand-made report of both drives of a real PC. Added Layer 5, cache rules for more programs (Chrome/Edge downloads and offline sites, Firefox relatives, NuGet, Bun, Telegram, Adobe, Android Studio, JetBrains and others), review-only rules for old AI chats, and a list that says why something big is not offered. Scour still never offers `Program Files`, `ProgramData`, Store apps, VM disks, vaults or databases, and never even lists Google Drive's `DriveFS`.
+* **Broader AI step:** Works with every decision model on OpenRouter as well as Gemini and OpenAI. A third question finds leftovers the Rulebook does not mention (review only). Biggest items first, up to 10 levels deep, one retry after a temporary error, and nothing the rules already settled is asked again. OpenRouter requests refuse providers that keep the data and models above the price Scour estimates with.
 
 ### Upcoming Milestones
 1. **Code Signing:** SignPath signing for the Windows downloads (needs the project owner to apply).

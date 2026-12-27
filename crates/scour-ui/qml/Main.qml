@@ -897,7 +897,7 @@ ApplicationWindow {
                         Text { text: "Provider:"; color: "#cbd5e1" }
                         ComboBox {
                             Layout.fillWidth: true
-                            model: ["gemini", "openai", "ollama"]
+                            model: ["gemini", "openai", "openrouter", "ollama"]
                             currentIndex: Math.max(0, model.indexOf(scour.aiProvider))
                             onActivated: scour.selectProvider(currentText)
                         }
@@ -934,7 +934,7 @@ ApplicationWindow {
                                 id: apiKeyField
                                 Layout.fillWidth: true
                                 echoMode: TextInput.Password
-                                placeholderText: "Enter Gemini or OpenAI API key..."
+                                placeholderText: "Enter your API key for this provider..."
                                 color: "#f8fafc"
                                 background: Rectangle { radius: 6; color: "#1e2433"; border.color: "#334155" }
                             }

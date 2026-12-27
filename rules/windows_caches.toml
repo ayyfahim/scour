@@ -389,3 +389,357 @@ min_age_days = 14
 default_selected = false
 risk = "rebuildable"
 description = "Compiled Unreal Engine asset/shader cache. Regenerates automatically when projects reopen."
+
+[[rule]]
+id = "chrome-downloads"
+name = "Google Chrome Component Downloads & Crash Reports"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\component_crx_cache",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\extensions_crx_cache",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\optimization_guide_model_store",
+]
+processes = ["chrome"]
+lockfile_relative = "..\\lockfile"
+min_age_days = 0
+default_selected = false
+risk = "rebuildable"
+description = "Installer copies of extensions and built-in parts, small built-in AI models and crash reports. The browser downloads what it needs again."
+
+[[rule]]
+id = "chrome-crash-reports"
+name = "Google Chrome Crash Reports"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Crashpad\\reports",
+]
+processes = ["chrome"]
+lockfile_relative = "..\\..\\lockfile"
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Reports about browser crashes."
+
+[[rule]]
+id = "chrome-offline-sites"
+name = "Google Chrome Offline Website Copies"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Service Worker\\CacheStorage",
+    "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*\\Service Worker\\ScriptCache",
+]
+processes = ["chrome"]
+lockfile_relative = "..\\..\\..\\lockfile"
+min_age_days = 0
+default_selected = false
+risk = "rebuildable"
+description = "Copies of websites that also work offline. Sites download them again. Logins are kept."
+
+[[rule]]
+id = "edge-downloads"
+name = "Microsoft Edge Component Downloads & Crash Reports"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\component_crx_cache",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\extensions_crx_cache",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\optimization_guide_model_store",
+]
+processes = ["msedge"]
+lockfile_relative = "..\\lockfile"
+min_age_days = 0
+default_selected = false
+risk = "rebuildable"
+description = "Installer copies of extensions and built-in parts, small built-in AI models and crash reports. The browser downloads what it needs again."
+
+[[rule]]
+id = "edge-crash-reports"
+name = "Microsoft Edge Crash Reports"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Crashpad\\reports",
+]
+processes = ["msedge"]
+lockfile_relative = "..\\..\\lockfile"
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Reports about browser crashes."
+
+[[rule]]
+id = "edge-offline-sites"
+name = "Microsoft Edge Offline Website Copies"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Service Worker\\CacheStorage",
+    "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*\\Service Worker\\ScriptCache",
+]
+processes = ["msedge"]
+lockfile_relative = "..\\..\\..\\lockfile"
+min_age_days = 0
+default_selected = false
+risk = "rebuildable"
+description = "Copies of websites that also work offline. Sites download them again. Logins are kept."
+
+[[rule]]
+id = "outlook-offline-sites"
+name = "Outlook (New) Offline Web Files"
+category = "apps"
+paths = [
+    "%LOCALAPPDATA%\\Microsoft\\Olk\\EBWebView\\Default\\Service Worker\\CacheStorage",
+    "%LOCALAPPDATA%\\Microsoft\\Olk\\EBWebView\\Default\\Service Worker\\ScriptCache",
+]
+processes = ["olk"]
+min_age_days = 0
+default_selected = false
+risk = "rebuildable"
+description = "Program files of the web-based Outlook. It downloads them again. Mails and sign-in are kept."
+
+[[rule]]
+id = "zen-cache"
+name = "Zen Browser Disk & Startup Cache"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\zen\\Profiles\\*\\cache2",
+    "%LOCALAPPDATA%\\zen\\Profiles\\*\\startupCache",
+]
+processes = ["zen"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Disk and startup caches. Bookmarks, logins and profiles are never touched."
+
+[[rule]]
+id = "librewolf-cache"
+name = "LibreWolf Disk & Startup Cache"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\LibreWolf\\Profiles\\*\\cache2",
+    "%LOCALAPPDATA%\\LibreWolf\\Profiles\\*\\startupCache",
+]
+processes = ["librewolf"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Disk and startup caches. Bookmarks, logins and profiles are never touched."
+
+[[rule]]
+id = "waterfox-cache"
+name = "Waterfox Disk & Startup Cache"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\Waterfox\\Profiles\\*\\cache2",
+    "%LOCALAPPDATA%\\Waterfox\\Profiles\\*\\startupCache",
+]
+processes = ["waterfox"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Disk and startup caches. Bookmarks, logins and profiles are never touched."
+
+[[rule]]
+id = "floorp-cache"
+name = "Floorp Disk & Startup Cache"
+category = "browsers"
+paths = [
+    "%LOCALAPPDATA%\\Floorp\\Profiles\\*\\cache2",
+    "%LOCALAPPDATA%\\Floorp\\Profiles\\*\\startupCache",
+]
+processes = ["floorp"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Disk and startup caches. Bookmarks, logins and profiles are never touched."
+
+[[rule]]
+id = "more-package-caches"
+name = "More Package Caches (NuGet, Bun, Yarn, node-gyp, Store apps)"
+category = "developer"
+paths = [
+    "%USERPROFILE%\\.nuget\\packages",
+    "%USERPROFILE%\\.bun\\install\\cache",
+    "%LOCALAPPDATA%\\Yarn\\Cache",
+    "%LOCALAPPDATA%\\node-gyp\\Cache",
+    "%LOCALAPPDATA%\\Packages\\*\\LocalCache\\Local\\npm-cache",
+    "%LOCALAPPDATA%\\Packages\\*\\LocalCache\\Local\\pip\\cache",
+    "%LOCALAPPDATA%\\Packages\\*\\LocalCache\\Local\\uv\\cache",
+]
+min_age_days = 7
+default_selected = false
+risk = "rebuildable"
+description = "Downloaded packages that are fetched again on the next build."
+
+[[rule]]
+id = "maven-repository"
+name = "Java Packages (Maven)"
+category = "developer"
+paths = [
+    "%USERPROFILE%\\.m2\\repository",
+]
+processes = ["java"]
+min_age_days = 7
+default_selected = false
+risk = "review"
+description = "Downloaded Java packages. Packages you built and installed yourself live here too, and those do not come back."
+
+[[rule]]
+id = "home-cache-folder"
+name = "App Caches in Your Home Folder"
+category = "developer"
+paths = [
+    "%USERPROFILE%\\.cache\\*",
+]
+min_age_days = 7
+default_selected = false
+risk = "review"
+description = "What programs put into the .cache folder. Some of it, such as AI models, is a big download."
+
+[[rule]]
+id = "nvidia-shader-cache"
+name = "NVIDIA Shader Cache"
+category = "gpu"
+paths = [
+    "%USERPROFILE%\\AppData\\LocalLow\\NVIDIA\\DXCache",
+]
+min_age_days = 14
+default_selected = false
+risk = "rebuildable_stutter"
+description = "Compiled GPU shaders. Safe to remove, but games will briefly recompile shaders (stutter) on next launch."
+
+[[rule]]
+id = "office-addin-packages"
+name = "Office Add-in Packages"
+category = "apps"
+paths = [
+    "%LOCALAPPDATA%\\Microsoft\\Office\\SolutionPackages",
+]
+processes = ["WINWORD", "EXCEL", "POWERPNT", "OUTLOOK"]
+min_age_days = 0
+default_selected = false
+risk = "rebuildable"
+description = "Web parts of Office add-ins. Office downloads them again."
+
+[[rule]]
+id = "adobe-app-caches"
+name = "Adobe Usage Data & Camera Raw AI Models"
+category = "creative"
+paths = [
+    "%APPDATA%\\com.adobe.dunamis",
+    "%APPDATA%\\Adobe\\CameraRaw\\ModelZoo",
+    "%LOCALAPPDATA%\\Adobe\\CameraRaw\\Cache",
+]
+processes = ["Photoshop", "Lightroom", "LightroomClassic", "Bridge", "Adobe Premiere Pro", "AfterFX", "Illustrator"]
+min_age_days = 0
+default_selected = false
+risk = "rebuildable"
+description = "Usage data waiting to be sent, and AI models that Camera Raw downloads again. Presets and settings are kept."
+
+[[rule]]
+id = "telegram-cache"
+name = "Telegram Media Cache"
+category = "apps"
+paths = [
+    "%APPDATA%\\Telegram Desktop\\tdata\\user_data*\\cache",
+    "%APPDATA%\\Telegram Desktop\\tdata\\user_data*\\media_cache",
+]
+processes = ["Telegram"]
+min_age_days = 0
+default_selected = false
+risk = "rebuildable"
+description = "Pictures and videos already seen in chats. Telegram loads them again. Chats and sign-in are kept."
+
+[[rule]]
+id = "remote-desktop-cache"
+name = "Remote Desktop Picture Cache"
+category = "apps"
+paths = [
+    "%LOCALAPPDATA%\\Microsoft\\Terminal Server Client\\Cache",
+]
+processes = ["mstsc"]
+min_age_days = 0
+default_selected = true
+risk = "safe"
+description = "Pictures of remote screens kept to draw them faster."
+
+[[rule]]
+id = "android-studio-cache"
+name = "Android Studio Caches & Indexes"
+category = "developer"
+paths = [
+    "%LOCALAPPDATA%\\Google\\AndroidStudio*\\caches",
+    "%LOCALAPPDATA%\\Google\\AndroidStudio*\\index",
+]
+processes = ["studio64"]
+min_age_days = 0
+default_selected = false
+risk = "rebuildable"
+description = "Android Studio builds these again, which makes the next start slow. Settings and projects are kept."
+
+[[rule]]
+id = "jetbrains-cache"
+name = "JetBrains Caches & Indexes"
+category = "developer"
+paths = [
+    "%LOCALAPPDATA%\\JetBrains\\*\\caches",
+    "%LOCALAPPDATA%\\JetBrains\\*\\index",
+]
+processes = ["idea64", "pycharm64", "webstorm64", "phpstorm64", "rider64", "clion64", "goland64", "rustrover64", "datagrip64"]
+min_age_days = 0
+default_selected = false
+risk = "rebuildable"
+description = "The editor builds these again, which makes the next start slow. Settings and projects are kept."
+
+[[rule]]
+id = "google-updater-cache"
+name = "Google Updater Downloads"
+category = "apps"
+paths = [
+    "%LOCALAPPDATA%\\Google\\GoogleUpdater\\crx_cache",
+]
+processes = ["updater"]
+min_age_days = 2
+default_selected = false
+risk = "rebuildable"
+description = "Installers already used by Google's updater."
+
+[[rule]]
+id = "codex-history"
+name = "Codex Chats & Generated Images"
+category = "ai_history"
+paths = [
+    "%USERPROFILE%\\.codex\\sessions",
+    "%USERPROFILE%\\.codex\\archived_sessions",
+    "%USERPROFILE%\\.codex\\generated_images",
+]
+processes = ["codex"]
+min_age_days = 0
+default_selected = false
+risk = "review"
+description = "Your old Codex chats and the pictures Codex made. They cannot be downloaded again."
+
+[[rule]]
+id = "claude-code-history"
+name = "Claude Code Chats"
+category = "ai_history"
+paths = [
+    "%USERPROFILE%\\.claude\\projects",
+]
+processes = ["claude"]
+min_age_days = 0
+default_selected = false
+risk = "review"
+description = "Your old Claude Code chats, per project. They cannot be downloaded again."
+
+[[rule]]
+id = "antigravity-history"
+name = "Antigravity Chats & Scratch Projects"
+category = "ai_history"
+paths = [
+    "%USERPROFILE%\\.gemini\\antigravity\\brain",
+    "%USERPROFILE%\\.gemini\\antigravity\\conversations",
+    "%USERPROFILE%\\.gemini\\antigravity\\scratch",
+]
+processes = ["Antigravity"]
+min_age_days = 0
+default_selected = false
+risk = "review"
+description = "Old Antigravity chats, their files, and test projects. They cannot be downloaded again."

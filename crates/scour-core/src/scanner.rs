@@ -74,10 +74,14 @@ const NOTABLE_EXTENSIONS: &[&str] = &[
 #[cfg(windows)]
 const HARDLINK_MIN_BYTES: u64 = 65_536;
 
+/// Files directly in a drive or in the user's own folder belong to no folder that could be listed, so
+/// smaller ones count too.
+const MIN_LOOSE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
 /// How many large files per folder are remembered for one-by-one review (largest first).
 const MAX_LARGE_FILES_PER_FOLDER: usize = 200;
 
-const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm", "m4v", "mts"];
+pub(crate) const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm", "m4v", "mts"];
 
 /// Walk configured roots safely and build compact hierarchical `FolderSummary` records.
 pub fn scan_roots(config: &ScanConfig, guard: &SafetyGuard) -> WalkOutput {
@@ -193,7 +197,7 @@ fn loose_root_file(
     }
     stats.files_scanned += 1;
     stats.total_bytes_seen = stats.total_bytes_seen.saturating_add(meta.len());
-    (meta.len() >= config.min_large_file_bytes).then(|| {
+    (meta.len() >= config.min_large_file_bytes.min(MIN_LOOSE_FILE_BYTES)).then(|| {
         let synced = cloud_roots.iter().any(|r| path.starts_with(r));
         large_file_clue(path, meta.len(), effective_touch_time(&meta), synced)
     })

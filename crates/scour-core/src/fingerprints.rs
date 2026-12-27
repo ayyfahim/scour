@@ -6,14 +6,16 @@
 //! 2. Chromium / Electron / CEF / WebView2 (`EBWebView`):
 //!    - Blockfile backend: `index` magic `0xC103CAC3` + `data_0` magic `0xC104CAC3`.
 //!    - SimpleCache backend: entry header magic `0xfcfb6d1ba7725c30`.
+//!    - SQL backend: `index` starting with `SQLCache` + `sqldb0`.
 //! 3. Windows Crash Dumps: `MDMP` (`4D 44 4D 50`) + version `0xA793`, or `PAGEDU64`/`PAGEDUMP`.
 //! 4. Squirrel.Windows / Velopack updaters (`Update.exe` + `packages/RELEASES` + old `.nupkg`/`app-*`).
 //! 5. Anchored, age-gated, Git-safe developer & game-engine build caches (`node_modules`, `target`,
 //!    `.venv`, Unity `Library`, Unreal `Intermediate`/`DerivedDataCache`).
 
-use crate::safety::{is_lockfile_free, SafetyGuard};
+use crate::leftovers::WHY_IN_USE;
+use crate::safety::{comparable_path, is_lockfile_free, SafetyGuard};
 use crate::scanner::{effective_touch_time, is_cloud_placeholder, measure_tree};
-use crate::types::{CleanupCandidate, Confidence, DetectionLayer, ScanProgress};
+use crate::types::{CleanupCandidate, Confidence, DetectionLayer, HeldBack, ScanProgress};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -32,6 +34,9 @@ pub const CHROMIUM_BLOCK_MAGIC: u32 = 0xC104_CAC3;
 /// Chromium SimpleCache entry initial magic (`net/disk_cache/simple/simple_entry_format.h`).
 pub const CHROMIUM_SIMPLE_INITIAL_MAGIC: u64 = 0xfcfb_6d1b_a772_5c30;
 
+/// Start of `index` in Chromium's newer SQL cache.
+const CHROMIUM_SQL_INDEX_MAGIC: &[u8] = b"SQLCache";
+
 /// Windows Minidump header constants (`MINIDUMP_HEADER`).
 pub const MINIDUMP_SIGNATURE: &[u8; 4] = b"MDMP";
 pub const MINIDUMP_VERSION_LO: u16 = 0xA793;
@@ -45,6 +50,25 @@ pub fn detect_structural_caches(
     min_candidate_bytes: u64,
     dev_artifact_min_age_days: i64,
     progress: &ScanProgress,
+) -> Vec<CleanupCandidate> {
+    detect_structural_caches_with_held(
+        dirs,
+        guard,
+        min_candidate_bytes,
+        dev_artifact_min_age_days,
+        progress,
+        &mut Vec::new(),
+    )
+}
+
+/// Like `detect_structural_caches`, and also notes caches that are in use or too fresh to offer.
+pub fn detect_structural_caches_with_held(
+    dirs: &[PathBuf],
+    guard: &SafetyGuard,
+    min_candidate_bytes: u64,
+    dev_artifact_min_age_days: i64,
+    progress: &ScanProgress,
+    held_back: &mut Vec<HeldBack>,
 ) -> Vec<CleanupCandidate> {
     let mut candidates = Vec::new();
     let mut claimed_roots: HashSet<PathBuf> = HashSet::new();
@@ -64,13 +88,30 @@ pub fn detect_structural_caches(
         // Looking for VM disks and vaults is slow, so it happens only once something was found.
         let no_vault = || guard.check_precious_vault(dir).is_none();
 
-        // 1. Chromium / Electron / WebView2 Blockfile or SimpleCache (byte-verified!)
-        if let Some(kind) = detect_chromium_cache(dir) {
-            if no_vault()
-                && guard.check_appdata_guard(dir).is_none()
-                && chromium_parent_unlocked(dir)
-            {
+        // 1. Chromium / Electron / WebView2 Blockfile or SimpleCache, or a Firefox cache
+        let browser_cache = detect_chromium_cache(dir)
+            .map(|kind| (kind, "chromium_cache"))
+            .or_else(|| is_firefox_cache(dir).then_some(("Firefox-type", "firefox_cache")))
+            .or_else(|| is_locked_chromium_cache(dir).then_some(("Chromium/Electron", "locked_cache")));
+        if let Some((kind, category)) = browser_cache {
+            if no_vault() && guard.check_appdata_guard(dir).is_none() {
                 let (size, count, touched) = measure_tree(dir);
+                let unlocked = match category {
+                    "locked_cache" => false,
+                    "firefox_cache" => is_lockfile_free(&dir.with_file_name("parent.lock")),
+                    _ => chromium_parent_unlocked(dir),
+                };
+                if size >= min_candidate_bytes && !unlocked {
+                    claimed_roots.insert(dir.clone());
+                    held_back.push(HeldBack {
+                        path: dir.clone(),
+                        size_bytes: size,
+                        file_count: count,
+                        last_touched: touched,
+                        reason: format!("{kind} cache. {WHY_IN_USE}"),
+                    });
+                    continue;
+                }
                 if size >= min_candidate_bytes {
                     claimed_roots.insert(dir.clone());
                     candidates.push(CleanupCandidate {
@@ -80,7 +121,7 @@ pub fn detect_structural_caches(
                         file_count: count,
                         layer: DetectionLayer::StructuralFingerprint,
                         confidence: Confidence::HighSafe,
-                        category: "chromium_cache".to_string(),
+                        category: category.to_string(),
                         reason: format!("Byte-verified {} cache directory", kind),
                         last_touched: touched,
                         is_cloud_synced: false,
@@ -155,9 +196,13 @@ pub fn detect_structural_caches(
         }
 
         // 5. Anchored developer & game-engine build artifacts
-        if let Some(dev_cand) =
-            detect_anchored_dev_artifact(dir, dev_artifact_min_age_days, min_candidate_bytes, now)
-        {
+        if let Some(dev_cand) = detect_anchored_dev_artifact(
+            dir,
+            dev_artifact_min_age_days,
+            min_candidate_bytes,
+            now,
+            held_back,
+        ) {
             if no_vault() {
                 claimed_roots.insert(dir.clone());
                 candidates.push(dev_cand);
@@ -194,6 +239,15 @@ pub fn detect_chromium_cache(dir: &Path) -> Option<&'static str> {
         }
     }
 
+    // Variant C: Chromium's newer SQL backend (`index` + `sqldb0`).
+    if dir.join("sqldb0").is_file() {
+        let mut head = [0u8; 8];
+        let read = open_local(&index_path).and_then(|mut f| f.read_exact(&mut head));
+        if read.is_ok() && head == *CHROMIUM_SQL_INDEX_MAGIC {
+            return Some("Chromium/Electron SQL");
+        }
+    }
+
     // Variant B: Chromium SimpleCache backend (`index-dir/the-real-index` + `*_0` entries).
     let simple_index = dir.join("index-dir").join("the-real-index");
     if simple_index.is_file() {
@@ -210,6 +264,42 @@ pub fn detect_chromium_cache(dir: &Path) -> Option<&'static str> {
     }
 
     None
+}
+
+/// An open app can keep `index` to itself. Then the file names tell what it is, but it is only ever
+/// held back, never offered.
+fn is_locked_chromium_cache(dir: &Path) -> bool {
+    ["index", "data_0", "data_1", "data_2", "data_3"]
+        .iter()
+        .all(|name| dir.join(name).is_file())
+        && !is_lockfile_free(&dir.join("index"))
+}
+
+/// Firefox-type cache outside AppData, such as a portable browser: `cache2` with a version number in
+/// front of `index` and entries named by hash. AppData has its own rules per browser.
+fn is_firefox_cache(dir: &Path) -> bool {
+    if dir.file_name().is_none_or(|n| !n.eq_ignore_ascii_case("cache2"))
+        || comparable_path(dir).contains("\\appdata\\")
+    {
+        return false;
+    }
+    // Big-endian version number, 1 to 255.
+    let Some(version) = read_u32_le(&dir.join("index")).map(u32::swap_bytes) else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(dir.join("entries")) else {
+        return false;
+    };
+    let mut names = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .take(32)
+        .peekable();
+    let is_hash = |n: String| {
+        n.len() == 40 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+    };
+    (1..=255).contains(&version) && names.peek().is_some() && names.all(is_hash)
 }
 
 /// Verify that a `.dmp` / `.mdmp` file starts with authentic Windows Minidump or Kernel Dump magic bytes.
@@ -355,6 +445,7 @@ fn detect_anchored_dev_artifact(
     min_age_days: i64,
     min_candidate_bytes: u64,
     now: DateTime<Utc>,
+    held_back: &mut Vec<HeldBack>,
 ) -> Option<CleanupCandidate> {
     let name = dir.file_name()?.to_str()?;
     let parent = dir.parent()?;
@@ -444,7 +535,18 @@ fn detect_anchored_dev_artifact(
     if min_age_days > 0 {
         match touched {
             Some(dt) if (now - dt).num_days() >= min_age_days => {}
-            _ => return None,
+            _ => {
+                held_back.push(HeldBack {
+                    path: dir.to_path_buf(),
+                    size_bytes: size,
+                    file_count: count,
+                    last_touched: touched,
+                    reason: format!(
+                        "{reason}. Used in the last {min_age_days} days, so the project looks active."
+                    ),
+                });
+                return None;
+            }
         }
     }
 
@@ -466,7 +568,8 @@ fn detect_anchored_dev_artifact(
 
 fn chromium_parent_unlocked(cache_dir: &Path) -> bool {
     let mut cur = cache_dir.parent();
-    for _ in 0..3 {
+    // `Partitions\<name>\Cache\Cache_Data` sits four levels below the lockfile.
+    for _ in 0..5 {
         if let Some(p) = cur {
             let lock = p.join("lockfile");
             if lock.exists() && !is_lockfile_free(&lock) {
@@ -565,6 +668,12 @@ mod tests {
         fs::write(fake_cache.join("index"), b"NOT_CHROME").unwrap();
         fs::write(fake_cache.join("data_0"), b"USER_SAVE_DATA").unwrap();
         assert_eq!(detect_chromium_cache(&fake_cache), None);
+
+        // The SQL backend. Its name alone proves nothing.
+        fs::write(fake_cache.join("sqldb0"), b"SQLite format 3").unwrap();
+        assert_eq!(detect_chromium_cache(&fake_cache), None);
+        fs::write(fake_cache.join("index"), b"SQLCacheWal3").unwrap();
+        assert_eq!(detect_chromium_cache(&fake_cache), Some("Chromium/Electron SQL"));
     }
 
     #[test]

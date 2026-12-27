@@ -1,9 +1,10 @@
 //! Layer 1: Deterministic, community-editable TOML cache rules.
 
 use crate::fingerprints::dir_contains_precious_markers;
+use crate::leftovers::{holds_logins, protected_contents, WHY_IN_USE, WHY_PROTECTED};
 use crate::safety::{is_cache_owner_idle, SafetyGuard};
 use crate::scanner::measure_tree;
-use crate::types::{CleanupCandidate, Confidence, DetectionLayer};
+use crate::types::{CleanupCandidate, Confidence, DetectionLayer, HeldBack};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -56,13 +57,26 @@ pub fn load_rules(custom_toml: Option<&Path>) -> anyhow::Result<Vec<CacheRule>> 
     Ok(parsed.rule)
 }
 
+/// Items inside Temp are often in use. Only the big ones are worth a line in the "held back" list.
+const MIN_HELD_TEMP_BYTES: u64 = 50 * 1024 * 1024;
+
 /// Evaluate Layer 1 deterministic cache rules safely against the local filesystem.
 pub fn evaluate_rules(
     rules: &[CacheRule],
     guard: &SafetyGuard,
     min_candidate_bytes: u64,
 ) -> Vec<CleanupCandidate> {
+    evaluate_rules_with_held(rules, guard, min_candidate_bytes).0
+}
+
+/// Like `evaluate_rules`, and also tells what the rules found but do not offer, and why.
+pub fn evaluate_rules_with_held(
+    rules: &[CacheRule],
+    guard: &SafetyGuard,
+    min_candidate_bytes: u64,
+) -> (Vec<CleanupCandidate>, Vec<HeldBack>) {
     let mut candidates = Vec::new();
+    let mut held_back = Vec::new();
     let now = Utc::now();
 
     for rule in rules {
@@ -83,10 +97,7 @@ pub fn evaluate_rules(
             if !target.exists() {
                 continue;
             }
-            if guard.check_protected(&target).is_some()
-                || guard.check_appdata_guard(&target).is_some()
-                || guard.check_subtree(&target, &[]).is_some()
-            {
+            if guard.check_protected(&target).is_some() || guard.contains_user_exclusion(&target) {
                 continue;
             }
 
@@ -95,26 +106,42 @@ pub fn evaluate_rules(
                 .as_ref()
                 .map(|rel| target.join(rel));
 
-            // Fail-closed: if owning app is running or lockfile is locked, skip cleanly.
-            if !is_cache_owner_idle(&rule.processes, lock_path.as_deref()) {
-                continue;
-            }
+            // Fail-closed: if owning app is running or lockfile is locked, it is only shown.
+            let mut held = if protected_contents(guard, &target).is_some() {
+                Some(WHY_PROTECTED.to_string())
+            } else if rule.risk == "review" && holds_logins(&target) {
+                Some("A browser login is stored inside.".to_string())
+            } else if !is_cache_owner_idle(&rule.processes, lock_path.as_deref()) {
+                Some(WHY_IN_USE.to_string())
+            } else {
+                None
+            };
 
             let (size_bytes, file_count, newest_touch) = measure_tree(&target);
             if size_bytes < min_candidate_bytes {
                 continue;
             }
 
-            if rule.min_age_days > 0 {
-                if let Some(dt) = newest_touch {
-                    if (now - dt).num_days() < rule.min_age_days {
-                        continue;
-                    }
+            let is_young = newest_touch.is_some_and(|t| (now - t).num_days() < rule.min_age_days);
+            if held.is_none() && rule.min_age_days > 0 && is_young {
+                held = Some(format!("Used in the last {} days.", rule.min_age_days));
+            }
+            if let Some(held) = held {
+                if !rule.children_only || size_bytes >= MIN_HELD_TEMP_BYTES {
+                    held_back.push(HeldBack {
+                        path: target,
+                        size_bytes,
+                        file_count,
+                        last_touched: newest_touch,
+                        reason: format!("{}. {held}", rule.name),
+                    });
                 }
+                continue;
             }
 
             let confidence = match rule.risk.as_str() {
                 "rebuildable_stutter" | "rebuildable" => Confidence::RebuildableWarning,
+                "review" => Confidence::ReviewRequired,
                 _ => Confidence::HighSafe,
             };
 
@@ -135,7 +162,7 @@ pub fn evaluate_rules(
         }
     }
 
-    candidates
+    (candidates, held_back)
 }
 
 /// Items directly inside Temp that may be offered. Links are ignored, and so is anything holding a
@@ -152,7 +179,8 @@ fn temp_children(temp: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Expand Windows `%VAR%` environment placeholders and bounded single-level `*` wildcards.
+/// Expand Windows `%VAR%` environment placeholders and bounded `*` wildcards. A `*` stands for a whole
+/// folder name or for a part of one (`AndroidStudio*`), never for several levels.
 pub fn expand_env_and_wildcards(pattern: &str) -> Vec<PathBuf> {
     let expanded = expand_windows_env_vars(pattern);
     if expanded.contains('%') {
@@ -170,17 +198,25 @@ pub fn expand_env_and_wildcards(pattern: &str) -> Vec<PathBuf> {
         return vec![PathBuf::from(normalized)];
     }
 
-    // Bounded single-segment wildcard expansion (max 128 profiles, never follows symlinks).
+    // Bounded single-segment wildcard expansion (max 256 matches per folder, never follows symlinks).
     let sep = if cfg!(windows) { '\\' } else { '/' };
     let parts: Vec<&str> = normalized.split(sep).collect();
     let mut current = vec![PathBuf::new()];
 
     for (idx, part) in parts.iter().enumerate() {
-        if *part == "*" {
+        if let Some((starts, ends)) = part.split_once('*') {
+            let (starts, ends) = (starts.to_lowercase(), ends.to_lowercase());
+            let fits = |name: &str| {
+                let name = name.to_lowercase();
+                name.len() >= starts.len() + ends.len()
+                    && name.starts_with(&starts)
+                    && name.ends_with(&ends)
+            };
             let mut next = Vec::new();
             for base in &current {
                 if let Ok(rd) = fs::read_dir(base) {
-                    for entry in rd.flatten().take(128) {
+                    let hits = rd.flatten().filter(|e| fits(&e.file_name().to_string_lossy()));
+                    for entry in hits.take(256) {
                         if let Ok(ft) = entry.file_type() {
                             if ft.is_dir() && !ft.is_symlink() {
                                 next.push(entry.path());

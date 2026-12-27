@@ -9,7 +9,7 @@ use scour_core::report::DryRunReport;
 use scour_core::safety::SafetyGuard;
 use scour_core::scanner::measure_tree;
 use scour_core::secrets;
-use scour_core::types::{format_bytes, CleanupCandidate, Confidence, ScanConfig};
+use scour_core::types::{format_bytes, CleanupCandidate, Confidence, HeldBack, ScanConfig};
 use scour_core::video;
 use scour_core::ScourEngine;
 use std::path::PathBuf;
@@ -118,7 +118,8 @@ struct AiArgs {
     /// AI provider backend.
     #[arg(long, value_enum)]
     provider: Option<ProviderArg>,
-    /// Model name (default: gemini-decision-2, gpt-6-luna, or qwen2.5:7b for Ollama).
+    /// Model name (default: gemini-decision-2, gpt-6-luna, google/gemini-decision-2 on OpenRouter, or
+    /// qwen2.5:7b for Ollama).
     #[arg(long)]
     model: Option<String>,
     /// Custom OpenAI-compatible or Ollama base URL (e.g. http://localhost:11434/v1).
@@ -171,6 +172,8 @@ impl AiArgs {
 enum ProviderArg {
     Gemini,
     Openai,
+    /// Decision models of many makers, such as `typesafe/jev-1.16`.
+    Openrouter,
     Ollama,
 }
 
@@ -179,6 +182,7 @@ impl ProviderArg {
         match self {
             Self::Gemini => "gemini",
             Self::Openai => "openai",
+            Self::Openrouter => "openrouter",
             Self::Ollama => "ollama",
         }
     }
@@ -188,6 +192,7 @@ impl ProviderArg {
         match self {
             Self::Gemini => Ok(AiProvider::Gemini),
             Self::Openai => Ok(AiProvider::OpenAiCompatible),
+            Self::Openrouter => Ok(AiProvider::OpenRouter),
             Self::Ollama => anyhow::bail!("Ollama runs on your own PC and needs no API key."),
         }
     }
@@ -304,6 +309,7 @@ fn main() -> Result<()> {
             println!();
 
             print_candidates(&report.candidates);
+            print_held_back(&report.held_back);
 
             if !report.ambiguous_videos.is_empty() {
                 let count = report.ambiguous_videos.len();
@@ -539,7 +545,7 @@ fn main() -> Result<()> {
                 println!("Saved your {} API key securely to {}", provider.name(), saved.display());
             }
             KeyCmd::Status => {
-                for provider in [ProviderArg::Gemini, ProviderArg::Openai] {
+                for provider in [ProviderArg::Gemini, ProviderArg::Openai, ProviderArg::Openrouter] {
                     let state = match secrets::load_api_key(provider.kind()?) {
                         Some(_) => "configured",
                         None => "not set",
@@ -667,6 +673,16 @@ fn print_report(report: &DryRunReport) {
         }
     }
 
+    if !report.held_back.is_empty() {
+        println!("\nFound, but not offered:");
+        for item in &report.held_back {
+            println!("  {:>10} | {}", format_bytes(item.size_bytes), item.anonymized_path);
+            if let Some(why) = &item.reason {
+                println!("      Why: {why}");
+            }
+        }
+    }
+
     println!();
     let problems = report.problems();
     if problems.is_empty() {
@@ -695,6 +711,22 @@ fn all_exclusions(from_args: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 
 fn quarantine_roots(engine: &ScourEngine, root: Option<PathBuf>) -> Vec<PathBuf> {
     root.map_or_else(|| engine.quarantine.existing_roots(), |r| vec![r])
+}
+
+fn print_held_back(items: &[HeldBack]) {
+    if items.is_empty() {
+        return;
+    }
+    let total: u64 = items.iter().map(|h| h.size_bytes).sum();
+    println!(
+        "\nFound, but not offered: {} item(s) totaling {}",
+        items.len(),
+        format_bytes(total)
+    );
+    for item in items {
+        println!("  {:>10} | {}", format_bytes(item.size_bytes), item.path.display());
+        println!("      Why: {}", item.reason);
+    }
 }
 
 fn print_candidates(candidates: &[CleanupCandidate]) {

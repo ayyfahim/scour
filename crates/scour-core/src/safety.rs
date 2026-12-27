@@ -365,12 +365,14 @@ impl SafetyGuard {
             return None;
         }
 
-        // Two narrow exceptions, both limited to one exact location:
-        // - Firefox keeps rebuildable caches under a folder called `Profiles`.
-        // - Leftover installers in `%TEMP%` naturally contain `.exe`/`.dll`/`.sys` files.
+        // Two narrow exceptions:
+        // - Firefox and its relatives keep rebuildable caches under a folder called `Profiles`.
+        // - `.exe`/`.dll`/`.sys` files are normal in leftover installers in `%TEMP%`, updater
+        //   downloads and replaced app versions (both proven on disk, see `leftovers.rs`).
         //   Databases, keys and saves stay protected there, at any depth.
         let is_firefox_cache = is_firefox_cache_path(&comparable_path(path));
-        let is_temp_child = self.is_user_temp_child(path);
+        let programs_allowed =
+            self.is_user_temp_child(path) || crate::leftovers::is_program_leftover(path);
 
         // Check every path segment (supporting both Windows `\` and Unix `/` separators).
         for seg in lower_full.split(['\\', '/']) {
@@ -386,7 +388,7 @@ impl SafetyGuard {
         // Check file extension if this is a file.
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext_lower = ext.to_lowercase();
-            let waived = is_temp_child && is_program_file_ext(&ext_lower);
+            let waived = programs_allowed && is_program_file_ext(&ext_lower);
             if !waived && self.appdata_blocked_exts.contains(&ext_lower) {
                 return Some(ProtectionReason::AppDataNeverTouchExtension(ext_lower));
             }
@@ -395,7 +397,7 @@ impl SafetyGuard {
         // If this is a directory on disk, verify it does not directly contain installed `.exe`/`.dll`
         // or protected SQLite/key/save files (top-level inspection so we never delete an app install
         // living in `%LocalAppData%\Programs` or `%LocalAppData%\<App>`).
-        if is_temp_child && path.is_dir() {
+        if programs_allowed && path.is_dir() {
             for entry in WalkDir::new(path).min_depth(1).follow_links(false) {
                 let Ok(entry) = entry else {
                     return Some(ProtectionReason::UnreadableContents);
@@ -744,6 +746,98 @@ fn any_process_running(names: &[String]) -> anyhow::Result<bool> {
     Ok(false)
 }
 
+/// One running program: where it was started from or, if it hides that, only its file name.
+pub(crate) enum RunningProgram {
+    Path(PathBuf),
+    NameOnly(String),
+}
+
+/// Everything that runs right now. An error means "unknown", so callers must fail closed.
+#[cfg(windows)]
+pub(crate) fn running_programs() -> anyhow::Result<Vec<RunningProgram>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut programs = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            anyhow::bail!("CreateToolhelp32Snapshot failed");
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let mut path = None;
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+            if !process.is_null() {
+                let mut buffer = vec![0u16; 32_768];
+                let mut len = buffer.len() as u32;
+                if QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len) != 0 {
+                    path = Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize])));
+                }
+                CloseHandle(process);
+            }
+            programs.push(match path {
+                Some(path) => RunningProgram::Path(path),
+                None => {
+                    let name = &entry.szExeFile;
+                    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                    RunningProgram::NameOnly(String::from_utf16_lossy(&name[..end]))
+                }
+            });
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    if programs.is_empty() {
+        anyhow::bail!("The list of running programs is empty");
+    }
+    Ok(programs)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn running_programs() -> anyhow::Result<Vec<RunningProgram>> {
+    let out = std::process::Command::new("ps").args(["-axo", "comm="]).output()?;
+    if !out.status.success() {
+        anyhow::bail!("ps failed");
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            if line.starts_with('/') {
+                RunningProgram::Path(PathBuf::from(line))
+            } else {
+                RunningProgram::NameOnly(line.to_string())
+            }
+        })
+        .collect())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn running_programs() -> anyhow::Result<Vec<RunningProgram>> {
+    let mut programs = Vec::new();
+    for entry in std::fs::read_dir("/proc")?.flatten() {
+        if !entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(path) = std::fs::read_link(entry.path().join("exe")) {
+            programs.push(RunningProgram::Path(path));
+        } else if let Ok(name) = std::fs::read_to_string(entry.path().join("comm")) {
+            programs.push(RunningProgram::NameOnly(name.trim().to_string()));
+        }
+    }
+    Ok(programs)
+}
+
 fn looks_like_windows_absolute(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     if bytes.len() >= 3
@@ -848,7 +942,7 @@ fn normalize_unix_path(s: &str) -> String {
 
 /// Lowercase, backslash-only form without a `\\?\` prefix or trailing separator, so the same
 /// folder always compares equal no matter how it was written.
-fn comparable_path(path: &Path) -> String {
+pub(crate) fn comparable_path(path: &Path) -> String {
     let normalized = path.to_string_lossy().replace('/', "\\").to_lowercase();
     normalized
         .strip_prefix("\\\\?\\")
@@ -865,12 +959,17 @@ fn normalized_temp_root(temp: &Path) -> Option<String> {
     (matches!(leaf, "temp" | "tmp") && !parent.is_empty()).then(|| normalized.clone())
 }
 
-/// Matches only `...\Mozilla\Firefox\Profiles\<profile>\cache2` and `...\startupCache`.
+/// Matches only `...\Mozilla\Firefox\Profiles\<profile>\cache2` and `...\startupCache`, and the
+/// same place of browsers built from Firefox.
 fn is_firefox_cache_path(comparable: &str) -> bool {
-    comparable
-        .split_once("\\mozilla\\firefox\\profiles\\")
-        .and_then(|(_, rest)| rest.split('\\').nth(1))
-        .is_some_and(|sub| matches!(sub, "cache2" | "startupcache"))
+    ["mozilla\\firefox", "zen", "librewolf", "waterfox", "floorp"]
+        .iter()
+        .any(|browser| {
+            comparable
+                .split_once(&format!("\\{browser}\\profiles\\"))
+                .and_then(|(_, rest)| rest.split('\\').nth(1))
+                .is_some_and(|sub| matches!(sub, "cache2" | "startupcache"))
+        })
 }
 
 /// Find the first "never touch" word that matches a path. Plain words match anywhere inside a
@@ -1037,6 +1136,15 @@ mod tests {
                 r"C:\Users\Alice\AppData\Local\Other\Profiles\x\cache2"
             ))
             .is_some());
+    }
+
+    #[test]
+    fn caches_of_firefox_relatives_are_allowed_too() {
+        let guard = SafetyGuard::default();
+        let check = |p: &str| guard.check_appdata_guard(Path::new(p));
+        assert_eq!(check(r"C:\Users\Alice\AppData\Local\zen\Profiles\ab.default\cache2"), None);
+        assert!(check(r"C:\Users\Alice\AppData\Local\zen\Profiles\ab.default\storage").is_some());
+        assert!(check(r"C:\Users\Alice\AppData\Local\frozen\Profiles\ab.default\cache2").is_some());
     }
 
     #[test]
