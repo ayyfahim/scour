@@ -8,13 +8,13 @@
 //! - Computes effective age using `max(modified_time, creation_time)` (never unreliable `atime`).
 
 use crate::safety::{is_at_or_below_path, ProtectionReason, SafetyGuard};
-use crate::types::{FileClue, FolderSummary, ScanConfig, ScanStats};
+use crate::types::{keep_going, FileClue, FolderSummary, ScanConfig, ScanStats};
 use crate::video;
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 use walkdir::WalkDir;
 
 // Win32 attribute and reparse tag constants (kept cross-platform so tests document them everywhere).
@@ -85,7 +85,6 @@ pub(crate) const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm
 
 /// Walk configured roots safely and build compact hierarchical `FolderSummary` records.
 pub fn scan_roots(config: &ScanConfig, guard: &SafetyGuard) -> WalkOutput {
-    let start = Instant::now();
     let mut stats = ScanStats::default();
     let mut folders = BTreeMap::new();
     let mut top_level_dirs = Vec::new();
@@ -160,8 +159,6 @@ pub fn scan_roots(config: &ScanConfig, guard: &SafetyGuard) -> WalkOutput {
             }
         }
     }
-
-    stats.duration_ms = start.elapsed().as_millis();
 
     WalkOutput {
         stats,
@@ -404,7 +401,7 @@ fn walk_dir(
 
             stats.files_scanned += 1;
             stats.total_bytes_seen = stats.total_bytes_seen.saturating_add(counted_size);
-            config.progress.add_file(counted_size);
+            config.progress.add_check();
             direct_size = direct_size.saturating_add(counted_size);
             total_size = total_size.saturating_add(counted_size);
             file_count += 1;
@@ -498,6 +495,9 @@ pub fn measure_tree(path: &Path) -> (u64, u64, Option<DateTime<Utc>>) {
     let mut seen_hardlinks: HashSet<FileIdentity> = HashSet::new();
 
     for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+        if !keep_going() {
+            break; // The scan gives no report then, so half a size is never shown.
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -731,7 +731,7 @@ pub fn appdata_dirs(roots: &[PathBuf], guard: &SafetyGuard) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut queue: VecDeque<(PathBuf, usize)> = roots.iter().map(|r| (r.clone(), 0)).collect();
     while let Some((dir, depth)) = queue.pop_front() {
-        if found.len() >= MAX_DIRS {
+        if found.len() >= MAX_DIRS || !keep_going() {
             break;
         }
         if depth < MAX_DEPTH {

@@ -1,9 +1,10 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Which detection layer discovered a cleanup candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -348,23 +349,29 @@ fn clue_list(clues: &[String], own_name: &str) -> String {
 /// Live numbers of a running scan, and the switch that stops it.
 #[derive(Debug, Default)]
 pub struct ScanProgress {
-    files: AtomicU64,
-    bytes: AtomicU64,
+    step: Mutex<&'static str>,
+    checks: AtomicU64,
     stopped: AtomicBool,
 }
 
 impl ScanProgress {
-    pub(crate) fn add_file(&self, bytes: u64) {
-        self.files.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    pub(crate) fn start_step(&self, name: &'static str) {
+        *self.step.lock().unwrap_or_else(PoisonError::into_inner) = name;
     }
 
-    /// Files and bytes seen so far.
-    pub fn seen(&self) -> (u64, u64) {
-        (
-            self.files.load(Ordering::Relaxed),
-            self.bytes.load(Ordering::Relaxed),
-        )
+    /// What the scan is looking at now, such as `known app caches`. Empty before it starts.
+    pub fn step(&self) -> &'static str {
+        *self.step.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn add_check(&self) {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many times the scan looked at something. Several steps can look at the same file, so this
+    /// shows that the scan is moving, not how many files there are.
+    pub fn checks(&self) -> u64 {
+        self.checks.load(Ordering::Relaxed)
     }
 
     /// Ask the scan to stop. It then ends with an error instead of a half-finished report.
@@ -375,6 +382,38 @@ impl ScanProgress {
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
     }
+}
+
+thread_local! {
+    /// The scan running on this thread. Folders are measured and checked deep inside every layer, and
+    /// this lets all of them show progress and stop.
+    static CURRENT_SCAN: RefCell<Option<Arc<ScanProgress>>> = const { RefCell::new(None) };
+}
+
+/// Ends the watching when dropped, so checks outside a scan never see an old "stop".
+#[must_use]
+pub(crate) struct WatchedScan;
+
+impl Drop for WatchedScan {
+    fn drop(&mut self) {
+        CURRENT_SCAN.set(None);
+    }
+}
+
+pub(crate) fn watch_scan(progress: &Arc<ScanProgress>) -> WatchedScan {
+    CURRENT_SCAN.set(Some(progress.clone()));
+    WatchedScan
+}
+
+/// Count one more check. Returns false once the scan on this thread was asked to stop: a safety check
+/// must then answer "protected", because it did not see everything.
+pub(crate) fn keep_going() -> bool {
+    CURRENT_SCAN.with_borrow(|scan| {
+        scan.as_ref().is_none_or(|progress| {
+            progress.add_check();
+            !progress.is_stopped()
+        })
+    })
 }
 
 /// Configuration for a local filesystem scan.
@@ -434,6 +473,7 @@ pub struct ScanStats {
     pub skipped_cloud_placeholders: u64,
     pub deduplicated_hardlinks: u64,
     pub skipped_errors: u64,
+    /// The whole scan, all layers included.
     pub duration_ms: u128,
 }
 

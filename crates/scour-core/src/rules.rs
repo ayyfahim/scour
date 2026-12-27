@@ -4,7 +4,7 @@ use crate::fingerprints::dir_contains_precious_markers;
 use crate::leftovers::{holds_logins, protected_contents, WHY_IN_USE, WHY_PROTECTED};
 use crate::safety::{is_cache_owner_idle, SafetyGuard};
 use crate::scanner::measure_tree;
-use crate::types::{CleanupCandidate, Confidence, DetectionLayer, HeldBack};
+use crate::types::{keep_going, CleanupCandidate, Confidence, DetectionLayer, HeldBack};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -94,6 +94,9 @@ pub fn evaluate_rules_with_held(
         }
 
         for target in matched_paths {
+            if !keep_going() {
+                return (candidates, held_back);
+            }
             if !target.exists() {
                 continue;
             }
@@ -173,6 +176,7 @@ fn temp_children(temp: &Path) -> Vec<PathBuf> {
     };
     entries
         .flatten()
+        .take_while(|_| keep_going())
         .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
         .map(|e| e.path())
         .filter(|p| !p.is_dir() || !dir_contains_precious_markers(p))

@@ -7,7 +7,7 @@
 
 use crate::safety::SafetyGuard;
 use crate::scanner::measure_tree;
-use crate::types::{CleanupCandidate, Confidence, DetectionLayer};
+use crate::types::{keep_going, CleanupCandidate, Confidence, DetectionLayer};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::fs;
@@ -231,6 +231,9 @@ pub fn detect_orphan_appdata_folders(
             continue;
         };
         for entry in rd.flatten() {
+            if !keep_going() {
+                return candidates;
+            }
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
