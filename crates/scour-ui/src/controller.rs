@@ -19,7 +19,7 @@ use scour_core::safety::is_at_or_below_path;
 use scour_core::scanner::{list_drives, parse_roots};
 use scour_core::secrets;
 use scour_core::types::{
-    format_bytes, CleanupCandidate, Confidence, DetectionLayer, ScanProgress, ScanReport,
+    format_bytes, CleanupCandidate, Confidence, DetectionLayer, HeldBack, ScanProgress, ScanReport,
 };
 use scour_core::ScourEngine;
 use serde_json::json;
@@ -98,6 +98,8 @@ pub mod qobject {
         #[qproperty(i32, min_candidate_kb)]
         #[qproperty(i32, dev_min_age_days)]
         #[qproperty(QString, breakdown_json)]
+        #[qproperty(QString, held_back_json)]
+        #[qproperty(i32, held_back_count)]
         #[qproperty(QString, map_json)]
         #[qproperty(QString, map_folder)]
         type ScourController = super::ScourControllerRust;
@@ -146,6 +148,10 @@ pub mod qobject {
         /// Show an item in Explorer / Finder / the file manager.
         #[qinvokable]
         fn show_in_folder(self: Pin<&mut Self>, row: i32);
+
+        /// The same for an item of the "held back" list.
+        #[qinvokable]
+        fn show_held_back(self: Pin<&mut Self>, row: i32);
 
         #[qinvokable]
         fn run_ai_triage(self: Pin<&mut Self>);
@@ -242,6 +248,8 @@ pub struct ScourControllerRust {
     min_candidate_kb: i32,
     dev_min_age_days: i32,
     breakdown_json: QString,
+    held_back_json: QString,
+    held_back_count: i32,
     map_json: QString,
     map_folder: QString,
 
@@ -312,6 +320,8 @@ impl Default for ScourControllerRust {
             min_candidate_kb: i32::try_from(settings.min_candidate_kb).unwrap_or(i32::MAX),
             dev_min_age_days: i32::try_from(settings.dev_min_age_days).unwrap_or(i32::MAX),
             breakdown_json: QString::from("[]"),
+            held_back_json: QString::from("[]"),
+            held_back_count: 0,
             map_json: QString::from("[]"),
             map_folder: QString::from(""),
             saved_settings: settings_problem.is_none().then_some(settings),
@@ -338,6 +348,23 @@ fn drives_json() -> String {
         .map(|(path, free)| json!({ "path": path.to_string_lossy(), "free": format_bytes(*free) }))
         .collect();
     json!(drives).to_string()
+}
+
+/// The "held back" list for the window. `row` is the place in the report, also after filtering.
+fn held_back_json(held_back: &[HeldBack]) -> String {
+    let items: Vec<_> = held_back
+        .iter()
+        .enumerate()
+        .map(|(row, item)| {
+            json!({
+                "row": row,
+                "path": item.path.to_string_lossy(),
+                "size": format_bytes(item.size_bytes),
+                "reason": item.reason,
+            })
+        })
+        .collect();
+    json!(items).to_string()
 }
 
 /// Open the file manager with this item selected.
@@ -521,18 +548,23 @@ impl qobject::ScourController {
                 match result {
                     Ok(report) => {
                         let video_count = report.ambiguous_videos.len() as i32;
+                        let app_caches = if settings.include_system_rules {
+                            ", plus the app caches on this PC"
+                        } else {
+                            ""
+                        };
                         let mut status = format!(
-                            "Scanned {} folders and {} files in {:.1} seconds (skipped {} protected, {} online-only)",
+                            "Scan finished in {:.1} seconds: {} folders and {} files where you chose{app_caches} (skipped {} protected, {} online-only).",
+                            report.stats.duration_ms as f64 / 1000.0,
                             report.stats.dirs_scanned,
                             report.stats.files_scanned,
-                            report.stats.duration_ms as f64 / 1000.0,
                             report.stats.skipped_protected,
                             report.stats.skipped_cloud_placeholders
                         );
                         if !report.held_back.is_empty() {
                             let bytes: u64 = report.held_back.iter().map(|h| h.size_bytes).sum();
                             status.push_str(&format!(
-                                ". {} more ({}) are in use, used recently, protected or installed programs. `scour scan` lists them.",
+                                " {} more ({}) are not offered. See \"Held back\" for the reasons.",
                                 report.held_back.len(),
                                 format_bytes(bytes)
                             ));
@@ -547,6 +579,11 @@ impl qobject::ScourController {
                                 CandidateRow { item, checked }
                             })
                             .collect();
+
+                        qobj.as_mut()
+                            .set_held_back_json(QString::from(&held_back_json(&report.held_back)));
+                        qobj.as_mut()
+                            .set_held_back_count(report.held_back.len() as i32);
 
                         {
                             let mut rust = qobj.as_mut().rust_mut();
@@ -581,8 +618,10 @@ impl qobject::ScourController {
         let text = if self.progress.is_stopped() {
             "Stopping...".to_string()
         } else {
-            let (files, bytes) = self.progress.seen();
-            format!("Scanning... {files} files, {} so far", format_bytes(bytes))
+            match self.progress.step() {
+                "" => "Starting the scan...".to_string(),
+                step => format!("Scanning {step}... {} checks so far", self.progress.checks()),
+            }
         };
         self.as_mut().set_status_text(QString::from(&text));
     }
@@ -602,8 +641,20 @@ impl qobject::ScourController {
             .and_then(|row| self.visible_indices.get(row))
             .and_then(|idx| self.all_rows.get(*idx))
             .map(|r| r.item.path.clone());
+        self.as_mut().reveal_or_warn(path);
+    }
+
+    fn show_held_back(mut self: Pin<&mut Self>, row: i32) {
+        let path = usize::try_from(row)
+            .ok()
+            .and_then(|row| self.last_report.as_ref()?.held_back.get(row))
+            .map(|h| h.path.clone());
+        self.as_mut().reveal_or_warn(path);
+    }
+
+    fn reveal_or_warn(self: Pin<&mut Self>, path: Option<PathBuf>) {
         if let Some(Err(err)) = path.map(|p| reveal(&p)) {
-            self.as_mut().set_status_text(QString::from(&format!(
+            self.set_status_text(QString::from(&format!(
                 "Could not open the file manager: {err}"
             )));
         }

@@ -3,6 +3,7 @@
 //! Core principle: if a path cannot be cleanly resolved, normalized, or verified idle,
 //! we FAIL CLOSED and treat it as protected.
 
+use crate::types::keep_going;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -59,7 +60,8 @@ pub enum ProtectionReason {
     ContainsUserExclusion,
     /// A "never touch" word from the user's Rulebook matches this path or something inside it.
     RulebookKeep(String),
-    /// Part of the folder could not be read, so its contents cannot be proven safe.
+    /// Part of the folder was not read (no access, or the scan was stopped), so its contents cannot be
+    /// proven safe.
     UnreadableContents,
 }
 
@@ -399,7 +401,7 @@ impl SafetyGuard {
         // living in `%LocalAppData%\Programs` or `%LocalAppData%\<App>`).
         if programs_allowed && path.is_dir() {
             for entry in WalkDir::new(path).min_depth(1).follow_links(false) {
-                let Ok(entry) = entry else {
+                let Some(entry) = entry.ok().filter(|_| keep_going()) else {
                     return Some(ProtectionReason::UnreadableContents);
                 };
                 let name = entry.file_name().to_string_lossy().to_lowercase();
@@ -510,7 +512,7 @@ impl SafetyGuard {
         }
 
         for entry in WalkDir::new(path).min_depth(1).follow_links(false) {
-            let Ok(entry) = entry else {
+            let Some(entry) = entry.ok().filter(|_| keep_going()) else {
                 return Some(ProtectionReason::UnreadableContents);
             };
             let relative = entry.path().strip_prefix(path).unwrap_or(entry.path());

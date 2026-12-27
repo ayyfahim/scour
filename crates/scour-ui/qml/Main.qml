@@ -204,11 +204,20 @@ ApplicationWindow {
                     }
 
                     Text {
+                        id: statusLine
                         text: scour.statusText
+                        // It can hold names from the disk, which must never be read as formatting.
+                        textFormat: Text.PlainText
                         color: "#cbd5e1"
                         font.pixelSize: 13
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 2
                         elide: Text.ElideRight
                         Layout.fillWidth: true
+                        HoverHandler { id: statusHover }
+                        ToolTip.visible: statusHover.hovered && statusLine.truncated
+                        ToolTip.delay: 400
+                        ToolTip.text: scour.statusText
                     }
 
                     Text {
@@ -229,7 +238,17 @@ ApplicationWindow {
 
                 // TAB 0: Scanner & Dry-Run Review
                 ColumnLayout {
+                    id: reviewTab
                     spacing: 12
+
+                    // The list of what Scour found but does not offer, instead of the normal one.
+                    property bool wantsHeldBack: false
+                    readonly property bool showsHeldBack: wantsHeldBack && scour.heldBackCount > 0
+
+                    function showTier(code) {
+                        wantsHeldBack = false
+                        scour.setConfidenceFilterMode(code)
+                    }
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -382,7 +401,7 @@ ApplicationWindow {
                                     width: breakdownBar.width * modelData.share
                                     height: breakdownBar.height
                                     color: root.tiers[modelData.code].color
-                                    TapHandler { onTapped: scour.setConfidenceFilterMode(modelData.code) }
+                                    TapHandler { onTapped: reviewTab.showTier(modelData.code) }
                                 }
                             }
                         }
@@ -436,23 +455,36 @@ ApplicationWindow {
                                 { label: "Safe", code: "high_safe" },
                                 { label: "AI Match", code: "high_ai" },
                                 { label: "Rebuildable", code: "rebuildable" },
-                                { label: "Review", code: "review" }
+                                { label: "Review", code: "review" },
+                                { label: "Held back", code: "held_back" }
                             ]
                             delegate: Button {
                                 required property var modelData
+                                readonly property bool active: modelData.code === "held_back"
+                                    ? reviewTab.showsHeldBack
+                                    : !reviewTab.showsHeldBack && scour.confidenceFilter === modelData.code
+                                visible: modelData.code !== "held_back" || scour.heldBackCount > 0
                                 Layout.preferredHeight: 30
-                                text: modelData.label
-                                onClicked: scour.setConfidenceFilterMode(modelData.code)
+                                text: modelData.code === "held_back"
+                                    ? modelData.label + " (" + scour.heldBackCount + ")"
+                                    : modelData.label
+                                onClicked: {
+                                    if (modelData.code === "held_back") {
+                                        reviewTab.wantsHeldBack = true
+                                    } else {
+                                        reviewTab.showTier(modelData.code)
+                                    }
+                                }
                                 background: Rectangle {
                                     radius: 6
-                                    color: scour.confidenceFilter === modelData.code ? "#2563eb" : "#161922"
-                                    border.color: scour.confidenceFilter === modelData.code ? "#3b82f6" : "#252b3b"
+                                    color: parent.active ? "#2563eb" : "#161922"
+                                    border.color: parent.active ? "#3b82f6" : "#252b3b"
                                 }
                                 contentItem: Text {
                                     text: parent.text
-                                    color: scour.confidenceFilter === modelData.code ? "#ffffff" : "#94a3b8"
+                                    color: parent.active ? "#ffffff" : "#94a3b8"
                                     font.pixelSize: 11
-                                    font.bold: scour.confidenceFilter === modelData.code
+                                    font.bold: parent.active
                                     leftPadding: 10
                                     rightPadding: 10
                                     verticalAlignment: Text.AlignVCenter
@@ -463,7 +495,7 @@ ApplicationWindow {
                         Item { Layout.fillWidth: true }
 
                         Text {
-                            visible: scour.candidateCount > 0
+                            visible: !reviewTab.showsHeldBack && scour.candidateCount > 0
                             text: scour.visibleCount === scour.candidateCount
                                 ? (scour.candidateCount + " item(s)")
                                 : ("Showing " + scour.visibleCount + " of " + scour.candidateCount)
@@ -480,6 +512,7 @@ ApplicationWindow {
                         ListView {
                             id: candidateList
                             anchors.fill: parent
+                            visible: !reviewTab.showsHeldBack
                             clip: true
                             spacing: 6
                             model: scour
@@ -621,11 +654,102 @@ ApplicationWindow {
                             }
                         }
 
+                        // What was found but is not offered. Nothing here can be selected or moved.
+                        ColumnLayout {
+                            anchors.fill: parent
+                            visible: reviewTab.showsHeldBack
+                            spacing: 8
+
+                            Text {
+                                text: "Scour found these but does not offer them. Each line says why. They cannot be selected."
+                                color: "#94a3b8"
+                                font.pixelSize: 12
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
+                            }
+
+                            ListView {
+                                id: heldBackList
+                                readonly property var all: JSON.parse(scour.heldBackJson)
+                                readonly property string query: scour.filterText.trim().toLowerCase()
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+                                spacing: 6
+                                model: query === "" ? all : all.filter(item =>
+                                    item.path.toLowerCase().includes(query) || item.reason.toLowerCase().includes(query))
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    visible: heldBackList.count === 0
+                                    text: "Nothing held back matches your search"
+                                    color: "#e2e8f0"
+                                    font.pixelSize: 16
+                                    font.bold: true
+                                }
+
+                                delegate: Rectangle {
+                                    id: heldRow
+                                    required property var modelData
+                                    width: heldBackList.width
+                                    height: 64
+                                    radius: 8
+                                    color: "#161922"
+                                    border.color: "#252b3b"
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.margins: 12
+                                        spacing: 12
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 4
+                                            Text {
+                                                text: heldRow.modelData.path
+                                                textFormat: Text.PlainText
+                                                color: "#f8fafc"
+                                                font.pixelSize: 13
+                                                font.bold: true
+                                                elide: Text.ElideMiddle
+                                                Layout.fillWidth: true
+                                            }
+                                            Text {
+                                                id: heldReason
+                                                text: heldRow.modelData.reason
+                                                textFormat: Text.PlainText
+                                                color: "#94a3b8"
+                                                font.pixelSize: 12
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                                HoverHandler { id: heldHover }
+                                                ToolTip.visible: heldHover.hovered && heldReason.truncated
+                                                ToolTip.delay: 400
+                                                ToolTip.text: heldRow.modelData.reason
+                                            }
+                                        }
+                                        Button {
+                                            text: "Show"
+                                            onClicked: scour.showHeldBack(heldRow.modelData.row)
+                                        }
+                                        Text {
+                                            text: heldRow.modelData.size
+                                            color: "#38bdf8"
+                                            font.pixelSize: 14
+                                            font.bold: true
+                                            Layout.preferredWidth: 88
+                                            horizontalAlignment: Text.AlignRight
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // Empty state before first scan or when filters match 0 rows
                         ColumnLayout {
                             anchors.centerIn: parent
                             spacing: 10
-                            visible: !scour.busy && scour.visibleCount === 0
+                            visible: !scour.busy && !reviewTab.showsHeldBack && scour.visibleCount === 0
 
                             Text {
                                 Layout.alignment: Qt.AlignHCenter

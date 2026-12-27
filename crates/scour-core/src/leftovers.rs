@@ -7,7 +7,7 @@
 use crate::safety::{comparable_path, running_programs, ProtectionReason, RunningProgram, SafetyGuard};
 use crate::scanner::{effective_touch_time, is_cloud_placeholder, measure_tree, VIDEO_EXTENSIONS};
 use crate::types::{
-    CleanupCandidate, Confidence, DetectionLayer, FolderSummary, HeldBack, ScanProgress,
+    keep_going, CleanupCandidate, Confidence, DetectionLayer, FolderSummary, HeldBack, ScanProgress,
 };
 use chrono::{DateTime, Utc};
 use std::cmp::Ordering;
@@ -95,6 +95,9 @@ pub fn detect_leftovers(
         }
     }
     for summary in folders.values() {
+        if progress.is_stopped() {
+            break;
+        }
         finder.video_work_folders(summary, folders);
     }
     finder.out
@@ -474,6 +477,7 @@ pub(crate) fn holds_logins(path: &Path) -> bool {
     const LOGIN_NAMES: &[&str] = &["cookies", "cookies.sqlite", "login data", "logins.json", "key4.db"];
     path.is_dir()
         && WalkDir::new(path).min_depth(1).follow_links(false).into_iter().any(|e| match e {
+            Ok(_) if !keep_going() => true,
             Ok(e) => LOGIN_NAMES.contains(&e.file_name().to_string_lossy().to_lowercase().as_str()),
             Err(_) => true,
         })
@@ -570,6 +574,10 @@ pub fn find_exact_copies(
     for (size, paths) in by_size.into_iter().rev().filter(|(_, p)| p.len() > 1) {
         let mut alike: HashMap<Vec<u8>, Vec<&PathBuf>> = HashMap::new();
         for path in paths {
+            if progress.is_stopped() {
+                return found;
+            }
+            progress.add_check();
             if let Ok(sample) = file_sample(path, size) {
                 alike.entry(sample).or_default().push(path);
             }
@@ -633,6 +641,9 @@ fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
     let (mut a, mut b) = (File::open(a)?, File::open(b)?);
     let (mut from_a, mut from_b) = (Vec::new(), Vec::new());
     loop {
+        if !keep_going() {
+            return Ok(false);
+        }
         from_a.clear();
         from_b.clear();
         (&mut a).take(PART).read_to_end(&mut from_a)?;

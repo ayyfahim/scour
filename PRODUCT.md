@@ -182,6 +182,10 @@ scour/
 * **Leftovers and "held back" (script v0.6.0):** Compared with a hand-made report of both drives of a real PC. Added Layer 5, cache rules for more programs (Chrome/Edge downloads and offline sites, Firefox relatives, NuGet, Bun, Telegram, Adobe, Android Studio, JetBrains and others), review-only rules for old AI chats, and a list that says why something big is not offered. Scour still never offers `Program Files`, `ProgramData`, Store apps, VM disks, vaults or databases, and never even lists Google Drive's `DriveFS`.
 * **Broader AI step:** Works with every decision model on OpenRouter as well as Gemini and OpenAI. A third question finds leftovers the Rulebook does not mention (review only). Biggest items first, up to 10 levels deep, one retry after a temporary error, and nothing the rules already settled is asked again. OpenRouter requests refuse providers that keep the data and models above the price Scour estimates with.
 
+* **Clearer scans in the desktop app:** Every slow step counts, says its name and can be stopped, the scan time covers the whole scan, and a read-only "Held back" list shows what is not offered and why. Not tried in the real app yet.
+
+Known bugs are listed in [`CHECKPOINT.md`](CHECKPOINT.md).
+
 ### Upcoming Milestones
 1. **Code Signing:** SignPath signing for the Windows downloads (needs the project owner to apply).
 2. **First Release:** Publish a version (steps in `README.md`).

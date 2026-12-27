@@ -25,10 +25,11 @@ pub mod video;
 use crate::ai::{AiBackend, AiConfig, AiTriageResult, HttpAiBackend};
 use crate::quarantine::{QuarantineEntry, QuarantineManager};
 use crate::safety::SafetyGuard;
-use crate::types::{CleanupCandidate, Confidence, HeldBack, ScanConfig, ScanReport};
+use crate::types::{watch_scan, CleanupCandidate, Confidence, HeldBack, ScanConfig, ScanReport};
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// High-level orchestrator used by both `scour-cli` and `scour-ui` (QML/cxx-qt).
 pub struct ScourEngine {
@@ -66,8 +67,11 @@ impl ScourEngine {
                 root.display()
             );
         }
+        let start = Instant::now();
+        let progress = &config.progress;
+        let _watched = watch_scan(progress);
         let stop_if_asked = || {
-            if config.progress.is_stopped() {
+            if progress.is_stopped() {
                 bail!("Scan stopped. Nothing was changed.");
             }
             Ok(())
@@ -78,6 +82,7 @@ impl ScourEngine {
 
         // Layer 1: Known Windows/OS cache rules
         if include_system_rules {
+            progress.start_step("known app caches");
             let known_rules = rules::load_rules(None)?;
             let (found, held) = rules::evaluate_rules_with_held(
                 &known_rules,
@@ -94,10 +99,12 @@ impl ScourEngine {
 
         // Fast safe filesystem walk
         stop_if_asked()?;
-        let walk = scanner::scan_roots(config, &self.guard);
+        progress.start_step("the folders you chose");
+        let mut walk = scanner::scan_roots(config, &self.guard);
         stop_if_asked()?;
 
         // Layer 2: Byte-verified structural cache fingerprints
+        progress.start_step("other caches");
         let mut dirs = walk.all_dirs;
         if include_system_rules {
             dirs.extend(scanner::appdata_dirs(&default_appdata_roots(), &self.guard));
@@ -107,7 +114,7 @@ impl ScourEngine {
             &self.guard,
             config.min_candidate_bytes,
             config.dev_artifact_min_age_days,
-            &config.progress,
+            progress,
             &mut held_back,
         ) {
             if seen_paths.insert(cand.path.clone()) {
@@ -118,6 +125,7 @@ impl ScourEngine {
         stop_if_asked()?;
         // Layer 4: Orphaned AppData check (only when scanning system/AppData locations)
         if include_system_rules {
+            progress.start_step("data of removed apps");
             let appdata_roots = default_appdata_roots();
             if !appdata_roots.is_empty() {
                 let inv = orphans::collect_installed_apps();
@@ -135,13 +143,15 @@ impl ScourEngine {
             }
         }
 
+        stop_if_asked()?;
         // Layer 5: Leftovers, exact copies, and the size of installed programs
+        progress.start_step("old versions and leftovers");
         let leftovers = leftovers::detect_leftovers(
             &dirs,
             &walk.folders,
             &self.guard,
             config.min_candidate_bytes,
-            &config.progress,
+            progress,
         );
         held_back.extend(leftovers.held_back);
         for cand in leftovers.offered {
@@ -156,12 +166,14 @@ impl ScourEngine {
             .chain(&walk.loose_files)
             .map(|f| (f.path.clone(), f.size_bytes))
             .collect();
+        progress.start_step("exact copies of big files");
         held_back.extend(leftovers::find_exact_copies(
             &big_files,
             &self.guard,
-            &config.progress,
+            progress,
         ));
         if include_system_rules && scans_program_drive(&config.roots) {
+            progress.start_step("installed programs");
             held_back.extend(leftovers::installed_places(
                 &self.guard,
                 config.min_folder_size_bytes,
@@ -179,6 +191,7 @@ impl ScourEngine {
         // Sort largest reclaimable candidates first
         candidates.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
 
+        walk.stats.duration_ms = start.elapsed().as_millis();
         Ok(ScanReport {
             stats: walk.stats,
             candidates,
@@ -290,4 +303,39 @@ fn default_appdata_roots() -> Vec<PathBuf> {
         }
     }
     roots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::leftovers::holds_logins;
+    use crate::scanner::measure_tree;
+    use std::fs;
+    use std::sync::Arc;
+
+    #[test]
+    fn slow_checks_count_and_stop_and_a_stopped_check_is_never_safe() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(tmp.path().join(name), "data").unwrap();
+        }
+        let guard = SafetyGuard::default();
+        let config = ScanConfig::default();
+        let progress: &Arc<_> = &config.progress;
+        {
+            let _watched = watch_scan(progress);
+            assert_eq!(measure_tree(tmp.path()).1, 3);
+            assert!(guard.check_subtree(tmp.path(), &[]).is_none());
+            assert!(!holds_logins(tmp.path()));
+            assert!(progress.checks() >= 9, "{}", progress.checks());
+
+            progress.stop();
+            assert_eq!(measure_tree(tmp.path()).1, 0);
+            assert!(guard.check_subtree(tmp.path(), &[]).is_some());
+            assert!(holds_logins(tmp.path()));
+        }
+        // The stop belongs to that scan only. Later checks, such as before moving, work as always.
+        assert_eq!(measure_tree(tmp.path()).1, 3);
+        assert!(guard.check_subtree(tmp.path(), &[]).is_none());
+    }
 }
