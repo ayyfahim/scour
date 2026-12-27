@@ -9,6 +9,7 @@ pub mod config;
 pub mod decision_api;
 pub mod fingerprints;
 pub mod frames;
+pub mod leftovers;
 pub mod orphans;
 pub mod overview;
 pub mod quarantine;
@@ -24,7 +25,7 @@ pub mod video;
 use crate::ai::{AiBackend, AiConfig, AiTriageResult, HttpAiBackend};
 use crate::quarantine::{QuarantineEntry, QuarantineManager};
 use crate::safety::SafetyGuard;
-use crate::types::{CleanupCandidate, Confidence, ScanConfig, ScanReport};
+use crate::types::{CleanupCandidate, Confidence, HeldBack, ScanConfig, ScanReport};
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -56,6 +57,7 @@ impl ScourEngine {
     /// - Layer 1: Community TOML cache rules (optional when scanning default OS targets)
     /// - Layer 2: Byte-verified structural cache fingerprints across scanned roots
     /// - Layer 4: Orphaned AppData detection (when `include_system_rules` is true)
+    /// - Layer 5: Leftovers such as replaced app versions and working files (never pre-selected)
     /// - Hierarchical `FolderSummary` tree + Tier 1 video container probe
     pub fn scan(&self, config: &ScanConfig, include_system_rules: bool) -> Result<ScanReport> {
         if let Some(root) = config.roots.iter().find(|r| safety::is_cloud_drive(r)) {
@@ -72,12 +74,18 @@ impl ScourEngine {
         };
         let mut candidates: Vec<CleanupCandidate> = Vec::new();
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut held_back: Vec<HeldBack> = Vec::new();
 
         // Layer 1: Known Windows/OS cache rules
         if include_system_rules {
             let known_rules = rules::load_rules(None)?;
-            for cand in rules::evaluate_rules(&known_rules, &self.guard, config.min_candidate_bytes)
-            {
+            let (found, held) = rules::evaluate_rules_with_held(
+                &known_rules,
+                &self.guard,
+                config.min_candidate_bytes,
+            );
+            held_back.extend(held);
+            for cand in found {
                 if seen_paths.insert(cand.path.clone()) {
                     candidates.push(cand);
                 }
@@ -94,12 +102,13 @@ impl ScourEngine {
         if include_system_rules {
             dirs.extend(scanner::appdata_dirs(&default_appdata_roots(), &self.guard));
         }
-        for cand in fingerprints::detect_structural_caches(
+        for cand in fingerprints::detect_structural_caches_with_held(
             &dirs,
             &self.guard,
             config.min_candidate_bytes,
             config.dev_artifact_min_age_days,
             &config.progress,
+            &mut held_back,
         ) {
             if seen_paths.insert(cand.path.clone()) {
                 candidates.push(cand);
@@ -126,7 +135,42 @@ impl ScourEngine {
             }
         }
 
+        // Layer 5: Leftovers, exact copies, and the size of installed programs
+        let leftovers = leftovers::detect_leftovers(
+            &dirs,
+            &walk.folders,
+            &self.guard,
+            config.min_candidate_bytes,
+            &config.progress,
+        );
+        held_back.extend(leftovers.held_back);
+        for cand in leftovers.offered {
+            if seen_paths.insert(cand.path.clone()) {
+                candidates.push(cand);
+            }
+        }
+        let big_files: Vec<(PathBuf, u64)> = walk
+            .folders
+            .values()
+            .flat_map(|f| &f.top_files)
+            .chain(&walk.loose_files)
+            .map(|f| (f.path.clone(), f.size_bytes))
+            .collect();
+        held_back.extend(leftovers::find_exact_copies(
+            &big_files,
+            &self.guard,
+            &config.progress,
+        ));
+        if include_system_rules && scans_program_drive(&config.roots) {
+            held_back.extend(leftovers::installed_places(
+                &self.guard,
+                config.min_folder_size_bytes,
+            ));
+        }
+        stop_if_asked()?;
+
         drop_covered_candidates(&mut candidates);
+        drop_covered_held(&mut held_back, &candidates);
         let cloud_roots = scanner::detect_cloud_sync_roots();
         for cand in &mut candidates {
             cand.is_cloud_synced |= cloud_roots.iter().any(|r| cand.path.starts_with(r));
@@ -142,6 +186,7 @@ impl ScourEngine {
             top_level_dirs: walk.top_level_dirs,
             ambiguous_videos: walk.ambiguous_videos,
             loose_files: walk.loose_files,
+            held_back,
         })
     }
 
@@ -163,7 +208,7 @@ impl ScourEngine {
         rulebook: &str,
         budget: &crate::types::CostBudget,
     ) -> Result<AiTriageResult> {
-        ai::run_hierarchical_triage(
+        ai::run_triage_with_hints(
             backend,
             &report.folders,
             &report.top_level_dirs,
@@ -171,6 +216,7 @@ impl ScourEngine {
             rulebook,
             budget,
             &self.guard,
+            &ai::RuleHints::from_report(report),
         )
     }
 
@@ -204,6 +250,33 @@ fn drop_covered_candidates(candidates: &mut Vec<CleanupCandidate>) {
             .skip(1)
             .any(|a| known.get(a) == Some(&c.confidence))
     });
+}
+
+/// Largest first, without anything that is already part of an offer or of another line.
+fn drop_covered_held(held_back: &mut Vec<HeldBack>, candidates: &[CleanupCandidate]) {
+    let offered: HashSet<&Path> = candidates.iter().map(|c| c.path.as_path()).collect();
+    let held: HashSet<PathBuf> = held_back.iter().map(|h| h.path.clone()).collect();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    held_back.retain(|h| {
+        !offered.contains(h.path.as_path())
+            && !h
+                .path
+                .ancestors()
+                .skip(1)
+                .any(|a| offered.contains(a) || held.contains(a))
+            && seen.insert(h.path.clone())
+    });
+    held_back.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+}
+
+/// True when the whole drive that holds `Program Files` is being scanned.
+fn scans_program_drive(roots: &[PathBuf]) -> bool {
+    std::env::var_os("ProgramFiles").is_some_and(|p| {
+        Path::new(&p)
+            .ancestors()
+            .last()
+            .is_some_and(|drive| roots.iter().any(|r| r == drive))
+    })
 }
 
 fn default_appdata_roots() -> Vec<PathBuf> {

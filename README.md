@@ -18,6 +18,8 @@ It combines deterministic OS/app cache rules and byte-verified structural cache 
      * Anchored, age-gated, Git-safe dev & game-engine build artifacts (`node_modules`, Cargo `target`, Python `.venv`, Unity `Library`, Unreal `Intermediate`/`DerivedDataCache`)
    * **Layer 3 (`safety.rs`):** Fail-closed Win32 & Unix guardrails — blocks system roots, secondary-drive Store trees (`\WpSystem`, `\WindowsApps`), `\GLOBALROOT`, Alternate Data Streams, Win32 trailing-dot path spoofing, Docker Desktop state, VM disks/encrypted vaults (`.vhdx`, `.vmdk`, `.hc`, `.kdbx`), and sensitive `%AppData%` profiles/databases/keys/installs.
    * **Layer 4 (`orphans.rs`):** Cross-references stale `%AppData%` folders against Windows Registry `Uninstall` keys + `Program Files` to surface uninstalled app leftovers for manual review.
+   * **Layer 5 (`leftovers.rs`):** Finds things that carry no cache signature but can be proven on disk: replaced app versions, updater and installer downloads, backup copies next to the original, archives that were already unpacked, rejected files, and working folders of finished video projects. Never pre-selected.
+   * **Held back:** Big things that are in use, used recently, protected, exact copies, or installed programs are listed with the reason instead of being left out silently. They cannot be selected.
 
 2. **Trap-Proof Windows Traversal (`scanner.rs`):**
    * Checks `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `RECALL_ON_OPEN` / `OFFLINE` **before** ever opening files so OneDrive cloud placeholders never hydrate or inflate disk counts.
@@ -31,8 +33,8 @@ It combines deterministic OS/app cache rules and byte-verified structural cache 
 4. **3-Tier Video Inspection (`video.rs`) + BYOK Privacy (`ai.rs`, `secrets.rs`):**
    * **Tier 1 (Free, pure Rust):** Reads MP4/MOV/MKV headers (skipping the picture data) for length, picture size, and to separate editing exports (`Lavf`, Premiere, DaVinci, OBS, CapCut) from phone/camera clips (`Apple`, `Samsung`, GPS tags).
    * **Tier 2/3 (Opt-in):** Grabs 6 frames locally (with `ffmpeg`, or the decoder built into Windows) into a single ~50 KB 2×3 JPEG contact sheet instead of uploading gigabytes of raw video, with an explicit cost estimate before running.
-   * **Decision models:** Defaults to `gemini-decision-2` (or `gpt-6-luna` on OpenAI), which return a probability per choice instead of free text. Scour also asks separately whether each item looks worth keeping, and only suggests cleanup when both answers agree. Folders and single big files are both covered.
-   * **BYOK Privacy:** Direct PC-to-API calls only (Gemini, OpenAI-compatible, or local Ollama), Windows DPAPI encrypted key storage, automatic `%USER%` path anonymization, and hard API-call / USD caps.
+   * **Decision models:** Defaults to `gemini-decision-2` (or `gpt-6-luna` on OpenAI). With an OpenRouter key, any of its decision models works, such as `typesafe/jev-1.16`. They return a probability per choice instead of free text. Scour also asks separately whether each item looks worth keeping, and only suggests cleanup when both answers agree. A third question finds leftovers your Rulebook does not mention; those are only ever shown for review. The biggest items are asked about first. Folders and single big files are both covered.
+   * **BYOK Privacy:** Direct PC-to-API calls only (Gemini, OpenAI-compatible, OpenRouter, or local Ollama), Windows DPAPI encrypted key storage, automatic `%USER%` path anonymization, and hard API-call / USD caps.
 
 ---
 

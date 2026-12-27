@@ -15,6 +15,8 @@ pub enum DetectionLayer {
     StructuralFingerprint,
     /// Layer 4: Uninstalled/orphaned AppData directory candidate.
     OrphanAppData,
+    /// Layer 5: Replaced app versions, used downloads, copies and working files. Always for review.
+    Leftover,
     /// Hierarchical AI folder/file triage guided by the user's Rulebook.
     AiRulebook,
     /// Tier 1/2 video metadata or visual contact-sheet AI triage.
@@ -27,6 +29,7 @@ impl DetectionLayer {
             Self::KnownRule => "Known Rule",
             Self::StructuralFingerprint => "Cache Fingerprint",
             Self::OrphanAppData => "Orphaned AppData",
+            Self::Leftover => "Leftovers",
             Self::AiRulebook => "AI Rulebook",
             Self::AiVideoVisual => "AI Visual Video",
         }
@@ -78,6 +81,17 @@ pub struct CleanupCandidate {
     pub video_deep_scan_eligible: bool,
     /// Whether this item is checked by default in preview UI.
     pub default_selected: bool,
+}
+
+/// Something big that Scour found but does not offer, with the reason in plain words. It has no
+/// checkbox, because nothing in this list may be moved by Scour.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeldBack {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub last_touched: Option<DateTime<Utc>>,
+    pub reason: String,
 }
 
 /// Compact summary of one directory sent to Layer 2 and the hierarchical AI loop.
@@ -437,6 +451,9 @@ pub struct ScanReport {
     /// Large files sitting directly in a drive root (`D:\old_render.mp4`), outside any folder.
     #[serde(default)]
     pub loose_files: Vec<FileClue>,
+    /// Found but not offered: in use, used recently, protected, or an installed program.
+    #[serde(default)]
+    pub held_back: Vec<HeldBack>,
 }
 
 /// Hierarchical AI decision per inspected folder.
@@ -471,7 +488,7 @@ impl Default for CostBudget {
     fn default() -> Self {
         Self {
             max_api_calls: 25,
-            max_depth: 5,
+            max_depth: 10,
             max_folders_per_batch: 30,
             max_estimated_usd: 0.25,
         }

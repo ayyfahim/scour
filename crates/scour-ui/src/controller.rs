@@ -385,6 +385,15 @@ fn merge_ai_rows(rows: &mut Vec<CandidateRow>, new: Vec<CleanupCandidate>, layer
         r.item.layer != layer && !(is_ai && new.iter().any(|n| n.path == r.item.path))
     });
     for item in new {
+        // The rules only suspected this one, so add what the AI thinks of it.
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|r| r.item.path == item.path && r.item.confidence == Confidence::ReviewRequired)
+        {
+            let own = row.item.reason.split(" | AI: ").next().unwrap_or_default();
+            row.item.reason = format!("{own} | AI: {}", item.reason);
+            continue;
+        }
         if !rows
             .iter()
             .any(|r| is_at_or_below_path(&item.path, &r.item.path))
@@ -512,7 +521,7 @@ impl qobject::ScourController {
                 match result {
                     Ok(report) => {
                         let video_count = report.ambiguous_videos.len() as i32;
-                        let status = format!(
+                        let mut status = format!(
                             "Scanned {} folders and {} files in {:.1} seconds (skipped {} protected, {} online-only)",
                             report.stats.dirs_scanned,
                             report.stats.files_scanned,
@@ -520,6 +529,14 @@ impl qobject::ScourController {
                             report.stats.skipped_protected,
                             report.stats.skipped_cloud_placeholders
                         );
+                        if !report.held_back.is_empty() {
+                            let bytes: u64 = report.held_back.iter().map(|h| h.size_bytes).sum();
+                            status.push_str(&format!(
+                                ". {} more ({}) are in use, used recently, protected or installed programs. `scour scan` lists them.",
+                                report.held_back.len(),
+                                format_bytes(bytes)
+                            ));
+                        }
 
                         let rows: Vec<CandidateRow> = report
                             .candidates
@@ -976,8 +993,8 @@ impl qobject::ScourController {
         if self.ai_provider().to_string().to_lowercase() != "ollama" {
             config.api_key = secrets::load_api_key(config.provider).unwrap_or_default();
         }
-        if config.provider == AiProvider::Gemini && config.api_key.is_empty() {
-            return Err("No API key saved. Add your Gemini BYOK key in Settings or switch to local Ollama.".into());
+        if config.provider != AiProvider::OpenAiCompatible && config.api_key.is_empty() {
+            return Err("No API key saved. Add your own key for this provider in Settings or switch to local Ollama.".into());
         }
         Ok(config)
     }

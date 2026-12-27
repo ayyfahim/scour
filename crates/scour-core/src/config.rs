@@ -6,6 +6,7 @@
 
 use crate::ai::{
     AiConfig, AiProvider, DEFAULT_GEMINI_MODEL, DEFAULT_OLLAMA_MODEL, DEFAULT_OPENAI_MODEL,
+    DEFAULT_OPENROUTER_MODEL,
 };
 use crate::rulebook::load_rulebook_preset;
 use crate::types::{CostBudget, ScanConfig};
@@ -26,7 +27,7 @@ fn config_file(name: &str) -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// `gemini`, `openai` or `ollama`.
+    /// `gemini`, `openai`, `openrouter` or `ollama`.
     pub provider: String,
     pub model: String,
     /// Empty for the provider's normal address.
@@ -111,6 +112,7 @@ impl Settings {
     pub fn provider_kind(&self) -> AiProvider {
         match self.provider.as_str() {
             "openai" | "ollama" => AiProvider::OpenAiCompatible,
+            "openrouter" => AiProvider::OpenRouter,
             _ => AiProvider::Gemini,
         }
     }
@@ -119,6 +121,7 @@ impl Settings {
     pub fn default_model(provider: &str) -> &'static str {
         match provider {
             "openai" => DEFAULT_OPENAI_MODEL,
+            "openrouter" => DEFAULT_OPENROUTER_MODEL,
             "ollama" => DEFAULT_OLLAMA_MODEL,
             _ => DEFAULT_GEMINI_MODEL,
         }

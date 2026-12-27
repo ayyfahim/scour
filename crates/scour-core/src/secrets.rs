@@ -3,7 +3,7 @@
 //! - On Windows: encrypts keys at rest using Windows DPAPI (`CryptProtectData` /
 //!   `CryptUnprotectData`), bound to the current Windows user profile — never plaintext!
 //! - On Linux/macOS: prefers environment variables (`SCOUR_API_KEY`, `GEMINI_API_KEY`,
-//!   `OPENAI_API_KEY`) and falls back to a `0600`-permissioned local file in the user's config dir.
+//!   `OPENAI_API_KEY`, `OPENROUTER_API_KEY`) and falls back to a `0600`-permissioned local file in the user's config dir.
 
 use crate::ai::AiProvider;
 use anyhow::{Context, Result};
@@ -19,6 +19,7 @@ pub fn load_api_key(provider: AiProvider) -> Option<String> {
     let provider_env = match provider {
         AiProvider::Gemini => "GEMINI_API_KEY",
         AiProvider::OpenAiCompatible => "OPENAI_API_KEY",
+        AiProvider::OpenRouter => "OPENROUTER_API_KEY",
     };
     for env_name in ["SCOUR_API_KEY", provider_env] {
         if let Ok(val) = std::env::var(env_name) {
@@ -67,6 +68,7 @@ fn key_file_name(provider: AiProvider) -> &'static str {
     match provider {
         AiProvider::Gemini => "gemini_api_key.bin",
         AiProvider::OpenAiCompatible => "openai_api_key.bin",
+        AiProvider::OpenRouter => "openrouter_api_key.bin",
     }
 }
 

@@ -3,9 +3,9 @@
 > Updated automatically at the end of every work cycle so scheduled runs always resume cleanly from the latest verified state.
 
 ## Current Checkpoint
-- **Last updated:** 2026-12-24
-- **Status:** M1 to M9 are finished, plus the disk map. `scripts/scour-dryrun.ps1` is at `v0.5.0`.
-- **Not tested yet:** "Keep Online Only" on a real OneDrive folder.
+- **Last updated:** 2026-12-27
+- **Status:** M1 to M9 are finished, plus the disk map. `scripts/scour-dryrun.ps1` is at `v0.6.0` (Layer 5 leftovers and the "held back" list).
+- **Not tested yet:** "Keep Online Only" on a real OneDrive folder. The new AI step has only run against a fake AI, not a real provider.
 - **Processed user dry-run reports:**
   - `/home/antigravity/upload/a48cd830-e5a6-49a0-ad76-37c9ae80c927/scour-dryrun-report.json` (`C:\` default folders + AppData)
   - `/home/antigravity/upload/0108a781-41df-4919-b0f7-9c8220be76d9/scour-dryrun-report.json` (Full `D:\`, 465.8 GB / 356,352 files)
@@ -37,5 +37,7 @@
 - [x] **M8** AI safety test with 153 invented folders (`scour ai-benchmark`)
 - [x] **M9** First real AI run, whole-drive scans, folder picker, live progress and Stop
 - [x] Disk map in the desktop app
+- [x] Layer 5 leftovers, more cache rules, and the "held back" list with reasons
+- [x] AI step: OpenRouter decision models, a question about leftovers, biggest first, one retry
 
 What comes next is listed under "Upcoming Milestones" in `PRODUCT.md`.
